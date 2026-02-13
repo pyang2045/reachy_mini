@@ -4,27 +4,28 @@ import logging
 import logging.handlers
 import os
 import random
-import time
 import threading
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from queue import Empty, Queue
 from typing import AsyncIterator, Optional
 
+import numpy as np
 import soundfile as sf
-
+from face_tracker import FaceTracker
 from fastapi import FastAPI
 from pydantic import BaseModel
+from tts import generate_speech
+
 from reachy_mini import ReachyMini
 from reachy_mini.motion.recorded_move import RecordedMoves
-
-from tts import generate_speech
 
 LOG_FILE = Path(__file__).parent / "bridge.log"
 LOG_MAX_BYTES = 1 * 1024 * 1024  # 1 MB
 
 logging.basicConfig(
-    level=logging.INFO,
+    level=os.environ.get("LOGLEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[
@@ -68,6 +69,8 @@ class BridgeState:
         self.worker_thread: Optional[threading.Thread] = None
         self.running = False
         self.currently_playing: Optional[str] = None
+        self.emotion_playing = threading.Event()
+        self.face_tracker: Optional[FaceTracker] = None
 
     def start(self) -> None:
         logger.info("Connecting to Reachy Mini...")
@@ -79,10 +82,18 @@ class BridgeState:
         self.running = True
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
+
+        self.face_tracker = FaceTracker(self.mini, self.emotion_playing)
+        self.face_tracker.start()
+
+        # Queue startup sequence
+        self.queue.put(PlayRequest(category="greeting", event="startup"))
         logger.info("Bridge service ready")
 
     def stop(self) -> None:
         self.running = False
+        if self.face_tracker:
+            self.face_tracker.stop()
         if self.mini:
             self.mini.__exit__(None, None, None)
 
@@ -107,28 +118,42 @@ class BridgeState:
                 emotion_name = self._resolve_emotion(req)
                 logger.info(f"Processing request{source}: emotion={emotion_name}, category={req.category}, tts={bool(req.tts_text)}")
 
+                # Move to initial position on startup
+                if req.event == "startup" and self.mini:
+                    logger.info("Moving to initial position...")
+                    self.mini.goto_target(np.eye(4), antennas=[0.0, 0.0], duration=2.0)
+
                 # Generate TTS audio if requested
                 tts_path: Optional[Path] = None
                 if req.tts_text:
                     logger.info(f"Generating TTS: {req.tts_text!r}")
                     tts_path = generate_speech(req.tts_text)
 
-                # Play voice on robot speaker, then wait for audio duration
-                voice_path = req.voice_file or (str(tts_path) if tts_path else None)
-                if voice_path and self.mini:
-                    data, samplerate = sf.read(voice_path)
-                    duration = len(data) / samplerate
-                    logger.info(f"Playing voice: {voice_path} ({duration:.1f}s)")
-                    self.mini.media.play_sound(voice_path)
-                    time.sleep(duration + 0.2)
+                # Pause face tracking during playback
+                self.emotion_playing.set()
+                try:
+                    # Play voice on robot speaker, then wait for audio duration
+                    voice_path = req.voice_file or (str(tts_path) if tts_path else None)
+                    if voice_path and self.mini:
+                        data, samplerate = sf.read(voice_path)
+                        duration = len(data) / samplerate
+                        logger.info(f"Playing voice: {voice_path} ({duration:.1f}s)")
+                        self.mini.media.play_sound(voice_path)
+                        time.sleep(duration + 0.2)
 
-                # Play emotion animation
-                if emotion_name and self.emotions and self.mini:
-                    self.currently_playing = emotion_name
-                    logger.info(f"Playing emotion: {emotion_name}")
-                    move = self.emotions.get(emotion_name)
-                    self.mini.play_move(move, initial_goto_duration=1.0)
-                    self.currently_playing = None
+                    # Play emotion animation
+                    if emotion_name and self.emotions and self.mini:
+                        self.currently_playing = emotion_name
+                        logger.info(f"Playing emotion: {emotion_name}")
+                        move = self.emotions.get(emotion_name)
+                        self.mini.play_move(move, initial_goto_duration=1.0)
+                        self.currently_playing = None
+
+                    # Return to neutral before resuming tracking
+                    if self.mini:
+                        self.mini.goto_target(head=np.eye(4), duration=0.5)
+                finally:
+                    self.emotion_playing.clear()
 
                 # Clean up temp TTS file
                 if tts_path and tts_path.exists():
@@ -137,6 +162,7 @@ class BridgeState:
             except Exception as e:
                 logger.error(f"Error processing queue item: {e}")
                 self.currently_playing = None
+                self.emotion_playing.clear()
             finally:
                 self.queue.task_done()
 
@@ -179,6 +205,38 @@ async def get_status() -> dict:
         "currently_playing": state.currently_playing,
         "running": state.running,
     }
+
+
+@app.get("/tracking/status")
+async def tracking_status() -> dict:
+    """Get face tracking status."""
+    tracker = state.face_tracker
+    if not tracker:
+        return {"enabled": False, "face_detected": False, "fps": 0.0, "paused_for_emotion": False, "looking_at_camera": False, "gaze_confidence": 0.0}
+    return {
+        "enabled": tracker.enabled,
+        "face_detected": tracker.face_detected,
+        "fps": round(tracker.fps, 1),
+        "paused_for_emotion": tracker.paused_for_emotion,
+        "looking_at_camera": tracker.looking_at_camera,
+        "gaze_confidence": tracker.gaze_confidence,
+    }
+
+
+@app.post("/tracking/enable")
+async def tracking_enable() -> dict:
+    """Enable face tracking."""
+    if state.face_tracker:
+        state.face_tracker.enable()
+    return {"status": "enabled"}
+
+
+@app.post("/tracking/disable")
+async def tracking_disable() -> dict:
+    """Disable face tracking."""
+    if state.face_tracker:
+        state.face_tracker.disable()
+    return {"status": "disabled"}
 
 
 @app.get("/emotions")
