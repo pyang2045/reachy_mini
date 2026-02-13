@@ -1,72 +1,71 @@
-# Claude Code + Reachy Mini Emotion Integration
+# Claude Code + Reachy Mini Emotion Integration — Design
 
 ## Summary
 
 Integrate Reachy Mini with Claude Code so the robot reacts to coding events and can be interactively controlled by Claude agents.
 
-Two components:
-1. **Hooks + shell scripts** — automatic emotion reactions to Claude Code events
-2. **MCP server** — full SDK control as tools for Claude Code and Claude Agent SDK
+Three components:
+1. **Bridge service** — standalone FastAPI app (port 8100) with FIFO queue, TTS, and WAV support
+2. **Hooks** — shell scripts that POST to the bridge on Claude Code events
+3. **MCP server** — full SDK control as tools; emotions route through bridge, motion is direct
 
 ## Architecture
 
 ```
-PURPOSE             | MECHANISM          | TRIGGER
---------------------+--------------------+--------------------
-Automatic reactions | Hook -> shell ->   | Claude Code events
-(idle, permission,  | curl to daemon     | (no agent involved)
- stop, user prompt) | REST API           |
-                    |                    |
-Interactive control | Claude Code calls  | Agent decides during
-(move head, nod,    | MCP tools directly | conversation
- look at, emote)    |                    |
+      HOOKS / SHELL / MCP / FUTURE VOICE
+             |
+        curl POST :8100
+             |
+             v
+    +-----------------------------------+
+    | BRIDGE SERVICE (standalone :8100) |
+    |                                   |
+    | POST /play                        |
+    |   { emotion, category,            |
+    |     voice_file, tts_text }        |
+    |                                   |
+    | +-- Queue (FIFO) ----------+      |
+    | | 1. emotion:greeting +TTS |      |
+    | | 2. emotion:idle +wav     |      |
+    | +--- processed one-by-one -+      |
+    |                                   |
+    | GET /status  (queue depth, etc.)  |
+    | GET /emotions (list available)    |
+    |                                   |
+    | ReachyMini SDK (persistent)       |
+    | TTS: OpenAI API or pyttsx3        |
+    | Audio: SDK play_sound()           |
+    +----------------+------------------+
+                     |
+                SDK calls
+                     |
+              +------v------+
+              | DAEMON :8000|
+              +------+------+
+                     |
+              +------v------+
+              |    ROBOT    |
+              +-------------+
+
+    MCP SERVER (Claude Code tools)
+    |
+    | motion tools: SDK direct (instant)
+    | emotion tools: curl to bridge (queued)
 ```
 
-```
-      CLAUDE CODE                        ANY CLAUDE AGENT
-    +-------------------+              +--------------------+
-    |  Hook events      |              |  Agent SDK app     |
-    |  (idle, stop,     |              |  (voice, chat,     |
-    |   permission)     |              |   automation)      |
-    +--------+----------+              +--------+-----------+
-             |                                  |
-             |  +-----------------------------+ |
-             +-->   MCP Server: reachy-mini   <-+
-                |                             |
-                |  Tools:                     |
-                |  - play_emotion(category)   |
-                |  - move_head(x,y,z,r,p,y)  |
-                |  - set_antennas(l, r)       |
-                |  - rotate_body(yaw)         |
-                |  - goto_target(...)         |
-                |  - look_at(x, y)            |
-                |  - get_position()           |
-                |  - wake_up() / sleep()      |
-                |                             |
-                |  Persistent ReachyMini      |
-                |  SDK connection             |
-                +---------+-------------------+
-                          |
-                   +------v------+
-                   | REACHY MINI |
-                   |  (hardware) |
-                   +-------------+
+## Component 1: Bridge Service
 
-      SHELL / OTHER APPS
-    +--------------------+
-    | Can still use      |
-    | daemon REST API    |
-    | via curl           |
-    +--------------------+
-```
+Standalone FastAPI app at `~/.claude/services/reachy-bridge/`.
 
-## Component 1: Hooks + Shell Scripts
+- **Persistent ReachyMini SDK connection** — no reconnect overhead
+- **FIFO queue** — emotions never dropped, processed one-by-one
+- **TTS** — configurable: OpenAI API if `OPENAI_API_KEY` set, else pyttsx3 (local)
+- **WAV playback** — custom voice files via SDK `play_sound()`
+- **Endpoints:** `POST /play`, `GET /status`, `GET /emotions`
 
-### Files
+## Component 2: Hook Scripts
 
-- `~/.claude/hooks/reachy-emotion.sh` — reusable CLI script
-- `~/.claude/hooks/reachy-emotion-hook.sh` — Claude Code hook entry point
-- `~/.claude/settings.json` — hook registration (alongside existing Pushover hooks)
+`~/.claude/hooks/reachy-emotion-hook.sh` — reads Claude Code JSON, maps to category, POSTs to bridge.
 
 ### Emotion Category Mapping
 
@@ -77,68 +76,39 @@ Interactive control | Claude Code calls  | Agent decides during
 | success   | success1, success2, enthusiastic1, proud1, cheerful1 | Stop              |
 | greeting  | welcoming1, welcoming2, enthusiastic2, helpful1     | UserPromptSubmit    |
 
-### Behavior
+Permission prompt also triggers TTS: "Hey, I need your approval to continue."
 
-- `reachy-emotion-hook.sh` reads JSON from stdin, extracts event type, maps to category
-- Calls `reachy-emotion.sh <category>` which picks a random emotion and fires curl in background
-- Fire-and-forget: no blocking, fails silently if daemon is down
-- `reachy-emotion.sh` is independently usable from any terminal
+## Component 3: MCP Server
 
-### Daemon REST API (already exists)
+FastMCP server at `~/.claude/mcp/reachy-mini-mcp/`.
 
-```
-POST /api/move/play/recorded-move-dataset/pollen-robotics/reachy-mini-emotions-library/{emotion_name}
-```
+| Tool            | Route     | Description                          |
+|-----------------|-----------|--------------------------------------|
+| play_emotion    | → bridge  | Queued emotion + optional TTS        |
+| list_emotions   | → bridge  | List available emotions              |
+| bridge_status   | → bridge  | Queue depth, currently playing       |
+| move_head       | → SDK     | Direct instant head control          |
+| set_antennas    | → SDK     | Direct instant antenna control       |
+| rotate_body     | → SDK     | Direct instant body rotation         |
+| goto_target     | → SDK     | Combined head+antenna+body           |
+| look_at         | → SDK     | Look at camera pixel coordinate      |
+| get_position    | → SDK     | Read current robot state             |
+| wake_up         | → SDK     | Wake up sequence                     |
+| go_to_sleep     | → SDK     | Sleep sequence                       |
 
-## Component 2: MCP Server
+## Concurrency
 
-### Transport
-
-stdio (standard Claude Code MCP integration)
-
-### Tools
-
-| Tool            | Parameters                                    | Description                          |
-|-----------------|-----------------------------------------------|--------------------------------------|
-| play_emotion    | category (string) or emotion_name (string)    | Play a pre-defined emotion animation |
-| move_head       | x, y, z, roll, pitch, yaw, duration           | Move head to target pose             |
-| set_antennas    | left, right, duration                         | Set antenna positions                |
-| rotate_body     | yaw, duration                                 | Rotate body                          |
-| goto_target     | head, antennas, body_yaw, duration            | Combined goto                        |
-| look_at         | x, y (image coords)                           | Look at point in camera frame        |
-| get_position    | (none)                                        | Get current head/antenna/body state  |
-| wake_up         | (none)                                        | Wake up the robot                    |
-| sleep           | (none)                                        | Put robot to sleep                   |
-| list_emotions   | (none)                                        | List available emotions              |
-
-### Connection
-
-- Maintains persistent `ReachyMini()` connection to daemon at localhost:8000
-- Pre-loads emotion library on startup
-- Graceful reconnection on connection loss
+- Bridge queue serializes emotions — no drops
+- MCP motion tools use SDK directly — may conflict with bridge emotion if daemon lock is held
+- Daemon `_play_move_lock` prevents hardware conflicts (second request warned/dropped)
 
 ## Phasing
 
-- **Phase 1 (this design):** Hooks + MCP server
-- **Phase 2 (future):** Voice recognition integration — agent listens to speech, reacts with emotions + head movement via same MCP server
+- **Phase 1 (this design):** Bridge + Hooks + MCP server
+- **Phase 2 (future):** Voice recognition → emotions via bridge
 
 ## Dependencies
 
-- Reachy Mini daemon must be running at localhost:8000
-- Python MCP SDK (`mcp` package)
-- Reachy Mini SDK (`reachy_mini` package)
-
-## Configuration
-
-MCP server registered in `~/.claude/settings.json` or project `.mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "reachy-mini": {
-      "command": "python",
-      "args": ["/path/to/reachy_mini_mcp_server.py"]
-    }
-  }
-}
-```
+- Reachy Mini daemon running at localhost:8000
+- Bridge service running at localhost:8100
+- Python: `fastapi`, `uvicorn`, `fastmcp`, `reachy_mini`, `openai`, `pyttsx3`
