@@ -28,8 +28,8 @@ REACTION_SCHEMA: dict[str, Any] = {
 HATCH_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "name": {"type": "string", "maxLength": 32},
-        "personality": {"type": "string", "maxLength": 200},
+        "name": {"type": "string", "minLength": 1, "maxLength": 32},
+        "personality": {"type": "string", "minLength": 1, "maxLength": 200},
     },
     "required": ["name", "personality"],
 }
@@ -77,7 +77,8 @@ def build_prompt(
     blurb = REASON_BLURBS.get(signal.reason, signal.reason)
     parts = [
         f"Your name is {persona.name}. Your personality: {persona.personality}.",
-        f"What just happened: {blurb} (reason={signal.reason}, detail={signal.detail}).",
+        f"What just happened: {blurb} "
+        f"(reason={signal.reason}, detail={signal.detail}).",
     ]
     if project:
         parts.append(
@@ -104,7 +105,13 @@ def parse_reaction(raw: str) -> Optional[tuple[str, str]]:
     return line, mood
 
 
-def _generate(client: Any, model: str, prompt: str, schema: dict, system: str) -> Optional[str]:
+def _generate(
+    client: Any,
+    model: str,
+    prompt: str,
+    schema: dict,
+    system: str,
+) -> Optional[str]:
     """Single Gemini call returning raw text, or None on any failure."""
     try:
         from google.genai import types
@@ -148,15 +155,24 @@ def hatch_persona(client: Any) -> Optional[Persona]:
         "debugging session funnier. Avoid the names Pip, Bit, Byte, Cog and Sparky."
     )
     raw = _generate(
-        client, GEMINI_TEXT_MODEL, prompt, HATCH_SCHEMA, "You invent robot characters."
+        client,
+        GEMINI_TEXT_MODEL,
+        prompt,
+        HATCH_SCHEMA,
+        "You invent robot characters.",
     )
     if not raw:
         return None
     try:
         data = json.loads(raw)
+        name = str(data["name"]).strip()[:32]
+        personality = str(data["personality"]).strip()[:200]
+        if not name or not personality:
+            logger.warning("[buddy] hatch returned empty name or personality")
+            return None
         return Persona(
-            name=str(data["name"])[:32],
-            personality=str(data["personality"])[:200],
+            name=name,
+            personality=personality,
             hatched_at=datetime.now(timezone.utc).isoformat(),
         )
     except (json.JSONDecodeError, KeyError, TypeError) as e:
