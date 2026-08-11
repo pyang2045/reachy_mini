@@ -33,7 +33,13 @@ def load_persona(path: Path = BUDDY_PATH) -> Optional[Persona]:
         )
     except FileNotFoundError:
         return None
-    except (json.JSONDecodeError, KeyError, TypeError, OSError, UnicodeDecodeError) as e:
+    except (
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        OSError,
+        UnicodeDecodeError,
+    ) as e:
         logger.warning(f"[buddy] persona unreadable at {path}: {e}")
         return None
 
@@ -47,7 +53,7 @@ def save_persona(persona: Persona, path: Path = BUDDY_PATH) -> None:
 
 
 def set_muted(muted: bool, path: Path = BUDDY_PATH) -> Optional[Persona]:
-    """Toggle mute. Returns the updated persona, or None if not hatched or not persisted."""
+    """Toggle mute. Returns updated persona or None if save fails."""
     persona = load_persona(path)
     if persona is None:
         return None
