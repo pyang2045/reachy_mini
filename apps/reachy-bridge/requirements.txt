@@ -4,3 +4,6 @@ reachy_mini
 numpy
 openai>=1.0
 pyttsx3>=2.90
+mediapipe>=0.10
+opencv-python>=4.8
+google-genai>=1.0

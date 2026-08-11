@@ -17,6 +17,7 @@ from face_tracker import FaceTracker
 from fastapi import FastAPI
 from pydantic import BaseModel
 from tts import generate_speech
+from voice_chat import VoiceChat
 
 from reachy_mini import ReachyMini
 from reachy_mini.motion.recorded_move import RecordedMoves
@@ -70,6 +71,7 @@ class BridgeState:
         self.running = False
         self.currently_playing: Optional[str] = None
         self.emotion_playing = threading.Event()
+        self.voice_chat: Optional[VoiceChat] = None
         self.face_tracker: Optional[FaceTracker] = None
 
     def start(self) -> None:
@@ -83,7 +85,14 @@ class BridgeState:
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
 
-        self.face_tracker = FaceTracker(self.mini, self.emotion_playing)
+        self.voice_chat = VoiceChat(self.mini, self.emotion_playing)
+
+        self.face_tracker = FaceTracker(
+            self.mini,
+            self.emotion_playing,
+            on_gaze_lock=self.voice_chat.start_session,
+            on_gaze_unlock=self.voice_chat.pause_session,
+        )
         self.face_tracker.start()
 
         # Queue startup sequence
@@ -92,6 +101,8 @@ class BridgeState:
 
     def stop(self) -> None:
         self.running = False
+        if self.voice_chat:
+            self.voice_chat.stop_session()
         if self.face_tracker:
             self.face_tracker.stop()
         if self.mini:
@@ -237,6 +248,49 @@ async def tracking_disable() -> dict:
     if state.face_tracker:
         state.face_tracker.disable()
     return {"status": "disabled"}
+
+
+@app.get("/voice-chat/status")
+async def voice_chat_status() -> dict:
+    """Get voice chat session status."""
+    vc = state.voice_chat
+    if not vc:
+        return {"session_active": False, "is_paused": False, "is_listening": False, "is_thinking": False, "is_speaking": False, "turn_count": 0}
+    return {
+        "session_active": vc.session_active,
+        "is_paused": vc.is_paused,
+        "is_listening": vc.is_listening,
+        "is_thinking": vc.is_thinking,
+        "is_speaking": vc.is_speaking,
+        "turn_count": vc.turn_count,
+    }
+
+
+@app.post("/voice-chat/start")
+async def voice_chat_start() -> dict:
+    """Manually start a voice chat session (for testing without camera)."""
+    if not state.voice_chat:
+        return {"status": "error", "message": "Voice chat not initialized"}
+    state.voice_chat.start_session()
+    return {"status": "started"}
+
+
+@app.post("/voice-chat/pause")
+async def voice_chat_pause() -> dict:
+    """Pause the voice chat session (keeps Gemini connection alive)."""
+    if not state.voice_chat:
+        return {"status": "error", "message": "Voice chat not initialized"}
+    state.voice_chat.pause_session()
+    return {"status": "paused"}
+
+
+@app.post("/voice-chat/stop")
+async def voice_chat_stop() -> dict:
+    """Fully stop and tear down the voice chat session."""
+    if not state.voice_chat:
+        return {"status": "error", "message": "Voice chat not initialized"}
+    state.voice_chat.stop_session()
+    return {"status": "stopped"}
 
 
 @app.get("/emotions")

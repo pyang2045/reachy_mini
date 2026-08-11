@@ -5,6 +5,7 @@ import math
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import mediapipe as mp
@@ -53,7 +54,7 @@ _TRACK_MARGIN = 0.25  # 25% margin on each side → safe 50% central region
 
 # Gaze debounce: require sustained gaze/loss before state transitions
 _GAZE_ON_DELAY = 0.3   # seconds of sustained gaze before tracking starts
-_GAZE_OFF_DELAY = 2.0  # seconds of sustained loss before tracking stops
+_GAZE_OFF_DELAY = 5.0  # seconds of sustained loss before tracking stops
 
 # Body rotation: maps face horizontal offset to body yaw
 _BODY_YAW_GAIN = 1.2  # radians of body yaw per unit of normalized offset (~69° max)
@@ -85,12 +86,16 @@ class FaceTracker:
         smoothing_alpha: float = 0.4,
         face_lost_timeout: float = 1.0,
         detection_confidence: float = 0.5,
+        on_gaze_lock: Callable[[], None] | None = None,
+        on_gaze_unlock: Callable[[], None] | None = None,
     ) -> None:
         self.mini = mini
         self.emotion_playing = emotion_playing
         self.smoothing_alpha = smoothing_alpha
         self.face_lost_timeout = face_lost_timeout
         self.detection_confidence = detection_confidence
+        self._on_gaze_lock = on_gaze_lock
+        self._on_gaze_unlock = on_gaze_unlock
 
         self._enabled = threading.Event()
         self._enabled.set()  # enabled by default
@@ -195,11 +200,15 @@ class FaceTracker:
             if held_duration >= _GAZE_ON_DELAY:
                 self.looking_at_camera = True
                 logger.info("Gaze locked (sustained %.1fs)", held_duration)
+                if self._on_gaze_lock:
+                    self._on_gaze_lock()
         elif not raw_looking and self.looking_at_camera:
             # Wants to stop tracking — require sustained loss
             if held_duration >= _GAZE_OFF_DELAY:
                 self.looking_at_camera = False
                 logger.info("Gaze unlocked (lost %.1fs)", held_duration)
+                if self._on_gaze_unlock:
+                    self._on_gaze_unlock()
 
     def _compute_body_yaw(self, smooth_u: float, w: int) -> float:
         """Compute body yaw from face horizontal position.
@@ -350,26 +359,32 @@ class FaceTracker:
                         # Gaze lost (debounced) — return to default position
                         self._was_tracking = False
                         self._smooth_body_yaw = 0.0
-                        logger.debug("Gaze lost, returning to default position")
+                        logger.info("Gaze lost (debounced), returning to default position")
                         try:
                             self.mini.goto_target(head=np.eye(4), body_yaw=0.0, duration=0.5)
                         except Exception:
                             logger.debug("goto_target failed", exc_info=True)
 
                 elif self.face_detected and (now - last_face_time > self.face_lost_timeout):
+                    was_looking = self.looking_at_camera
                     self.face_detected = False
                     self.looking_at_camera = False
                     self.gaze_confidence = 0.0
                     self._raw_gaze = False
+                    if was_looking:
+                        logger.info("Gaze lost (face disappeared)")
+                        if self._on_gaze_unlock:
+                            self._on_gaze_unlock()
                     if self._was_tracking:
                         self._was_tracking = False
                         self._smooth_body_yaw = 0.0
-                        logger.debug("Face lost, returning to default position")
+                        logger.info("Face lost, returning to default position")
                         try:
                             self.mini.goto_target(head=np.eye(4), body_yaw=0.0, duration=0.5)
                         except Exception:
                             logger.debug("goto_target failed", exc_info=True)
-                    logger.debug("Face lost")
+                    else:
+                        logger.info("Face lost")
 
                 # Target ~30 Hz
                 time.sleep(0.033)
