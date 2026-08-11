@@ -176,7 +176,7 @@ flowchart TD
 | Consecutive tool failures | ≥ 3 | `PostToolUseFailure` |
 | Repeat edits, one file | ≥ 4 in a turn | `PostToolUse` on Edit/Write |
 | Long turn | > 3 min | `UserPromptSubmit` → `Stop` delta |
-| Red → green | fail streak ≥ 2, then success | Bash tool exit codes, command matching `TEST_CMD_PATTERN` |
+| Red → green | same command failed ≥ 2, then succeeds | Bash tool exit codes, command matching `TEST_CMD_PATTERN` |
 | Idle return | — | existing `idle_prompt` Notification |
 | Plain end-of-turn | 1-in-5 roll | `Stop` |
 
@@ -186,6 +186,12 @@ flowchart TD
 - ≥ 10 min since the last reaction
 - No buddy item already pending (**single pending slot**)
 - Robot not mid-emotion (`emotion_playing`) and not in an active voice-chat session
+
+`red_to_green` is keyed to the **specific** failing command and is deliberately independent
+of the fail-streak counter. Two earlier designs were wrong and were caught in review: a shared
+boolean went stale so unrelated failures faked a recovery, and resetting the counter when
+`fail_streak` fired meant only a streak of exactly two could ever report a fix — foreclosing
+the long-struggle-then-green case that motivates the signal in the first place.
 
 The single pending slot matters: if several sessions finish turns together, reactions would
 otherwise stack behind a ~4–6s queue and speak about moments long past. Buddy reactions are
