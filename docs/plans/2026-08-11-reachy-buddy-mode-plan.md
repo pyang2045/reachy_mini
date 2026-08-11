@@ -1776,12 +1776,26 @@ if [ -f "$CACHE" ]; then
     read -r cached_at active < "$CACHE" 2>/dev/null || true
 fi
 
+# A torn cache write can leave a non-numeric value here; $(( )) would then
+# print a raw bash syntax error to stderr on every tool call. 0 forces a
+# re-curl, which rewrites the cache and self-heals.
+case "$cached_at" in
+    ''|*[!0-9]*) cached_at=0 ;;
+esac
+
 if [ $((now - cached_at)) -ge "$CACHE_TTL" ]; then
     active=$(curl -s --max-time 1 "$BRIDGE_URL/buddy/status" 2>/dev/null \
         | jq -r 'if .active then "yes" else "no" end' 2>/dev/null)
     # Unreachable bridge or malformed reply => treat as off.
     [ "$active" = "yes" ] || active="no"
-    printf '%s %s\n' "$now" "$active" > "$CACHE" 2>/dev/null || true
+    # Atomic temp-then-rename: parallel sessions share one $TMPDIR and can
+    # otherwise interleave into a torn line. The brace group is required so the
+    # shell's own redirect-open failure is captured too -- a bare
+    # `> "$CACHE" 2>/dev/null` still leaks "Permission denied" to real stderr.
+    tmp="$CACHE.$$"
+    {
+        printf '%s %s\n' "$now" "$active" > "$tmp" && mv -f "$tmp" "$CACHE"
+    } 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
 fi
 
 if [ "$active" != "yes" ]; then
