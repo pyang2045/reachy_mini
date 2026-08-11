@@ -58,7 +58,7 @@ Buddy mode is **characterful**: a persona reads what actually happened and has a
 | 1 | Expression channel | Robot speaks + moves. Terminal stays clean. |
 | 2 | Triggers | Notable events, idle/walked-away, rate-limited end-of-turn |
 | 3 | Persona | Name + personality only |
-| 4 | Reaction engine | `claude -p --model haiku` (subscription auth, no new key) |
+| 4 | Reaction engine | `gemini-2.5-flash` via the `genai` client already in the bridge |
 | 5 | Coexistence | Buddy supersedes reflexive hook when active; `/buddy off` restores it |
 | 6 | Notable detection | Python heuristics gate; LLM only writes the line |
 | 7 | Topology | Buddy as a module inside the bridge |
@@ -77,8 +77,7 @@ sequenceDiagram
     participant Q as Bridge FIFO queue
     participant R as Reachy Mini
 
-    CC->>H: Stop / Notification JSON (stdin)
-    Note over H: exit 0 if REACHY_BUDDY_INTERNAL=1
+    CC->>H: hook JSON (stdin)
     H->>B: GET /buddy/status (cached 60s)
     alt buddy off
         H->>H: fall through to reachy-emotion-hook.sh
@@ -91,7 +90,7 @@ sequenceDiagram
     alt gate closed (common)
         B--xB: silence, $0 spent
     else gate open
-        B->>B: claude -p --model haiku
+        B->>B: gemini-2.5-flash
         B->>Q: PlayRequest(category=mood, tts_text=line)
         Q->>R: emotion move + WaveNet speech
     end
@@ -105,7 +104,7 @@ New package `apps/reachy-bridge/buddy/`:
 |---|---|
 | `state.py` | Persona load/save, mute flag, hatch |
 | `tracker.py` | `SessionTracker` (per session) + `BuddyGovernor` (global) + `BUDDY_TUNING` |
-| `react.py` | Prompt assembly, `claude -p` subprocess, output parsing |
+| `react.py` | Prompt assembly, Gemini call, output parsing/validation |
 | `routes.py` | FastAPI endpoints |
 
 **Refactor folded in:** `server.py` is ~330 lines doing app setup, queue worker, and every
@@ -147,7 +146,7 @@ as app wiring plus `BridgeState`. Scoped to what buddy touches — `face_tracker
 }
 ```
 
-Hatching is one `claude -p --model haiku` call with a JSON schema, mirroring the original's
+Hatching is one `gemini-2.5-flash` call with a `response_schema`, mirroring the original's
 soul call. It runs once on first `/buddy`. If the file exists it is never regenerated.
 
 ## Gating pipeline
@@ -167,7 +166,7 @@ flowchart TD
     C3 -->|no| X
     C3 -->|yes| C4{robot busy?}
     C4 -->|yes| X
-    C4 -->|no| R[claude -p haiku → speak]
+    C4 -->|no| R[gemini-2.5-flash → speak]
 ```
 
 ### Stage 1 — notable signals (per session; any one opens the gate)
@@ -222,42 +221,56 @@ three sessions:  "over in reachy_mini — third time on that test"
 
 ## Reaction generation
 
+A single `generate_content` call on `gemini-2.5-flash` (a **text** model — distinct from the
+`gemini-2.5-flash-native-audio-preview-*` constant `voice_chat.py` uses), reusing the same
+`genai.Client` and `GEMINI_API_KEY`. Hard 10s timeout.
+
+```python
+types.GenerateContentConfig(
+    system_instruction=persona_prompt,
+    response_mime_type="application/json",
+    response_schema=REACTION_SCHEMA,   # line (maxLength 120) + mood enum
+    max_output_tokens=200,
+    temperature=1.0,
+)
 ```
-env REACHY_BUDDY_INTERNAL=1 \
-claude -p --model haiku \
-  --output-format json \
-  --allowedTools "" \
-  --append-system-prompt "<persona + rules>"
-```
-
-Run with `cwd=<tempdir>` and a hard 20s timeout.
-
-Three load-bearing details:
-
-- **`REACHY_BUDDY_INTERNAL=1`** — the recursion guard. `claude -p` triggers the user's hooks,
-  which POST to the bridge, which spawns `claude -p` — an infinite loop. The hook script exits
-  0 immediately when it sees this variable.
-  `--bare` would also skip hooks but forces API-key auth (OAuth is never read), defeating the
-  reason for choosing the CLI. The env guard is the correct fix.
-- **`--allowedTools ""`** — the buddy writes one sentence; it has no business touching the
-  filesystem.
-- **`cwd=<tempdir>`** — prevents `claude -p` auto-discovering the project `CLAUDE.md`, which
-  would inflate tokens and muddy the persona.
 
 **Prompt inputs:** persona; trigger reason and its counters; transcript tail capped at 5000
 chars (read from `transcript_path`); project basename when attribution is ambiguous.
 
-**Output** — a single JSON object so mood and line come from one call:
+**Output:**
 
 ```json
 { "line": "third time on that test, huh", "mood": "attention" }
 ```
 
 `mood` is constrained to the four existing `EMOTION_CATEGORIES`, so the buddy reuses the
-already-loaded emotion library and requires no new motion work. The line is capped at 120
-characters; anything longer is **discarded rather than truncated**, since a chopped-off
-sentence sounds broken through TTS. The result becomes one
+already-loaded emotion library and requires no new motion work.
+
+The 120-char cap goes in the **schema as `maxLength`**, not only the prompt — measured
+behavior showed the model ignoring a prompt-only instruction and returning 147 chars. The
+discard rule stays as a backstop: an over-long line is **discarded rather than truncated**,
+since a chopped-off sentence sounds broken through TTS. The result becomes one
 `PlayRequest(category=mood, tts_text=line)`.
+
+### Why not `claude -p`
+
+Measured on the real CLI (2.1.227, `--model haiku`, warm cache):
+
+| | cost / reaction | latency | prompt tokens |
+|---|---|---|---|
+| `claude -p` | **$0.032** | **~11 s** | ~58,000 |
+| `gemini-2.5-flash` | ~$0.0005 (est.) | ~1–2 s (est.) | ~2,000 |
+
+`claude -p` runs a full agentic loop (`num_turns: 3`) and loads the entire Claude Code system
+prompt and tool definitions on every call to produce one sentence — ~$30/month at a 10-minute
+cooldown, with the buddy commenting 11 seconds after the moment it is reacting to.
+
+**A hazard disappears with it.** `claude -p` fires the user's own hooks, which POST to the
+bridge, which spawns `claude -p` — unbounded recursion, previously guarded by a
+`REACHY_BUDDY_INTERNAL=1` env var. With an in-process API call there is no subprocess and no
+recursion, so **the guard is removed entirely**. (`--bare` was rejected as an alternative
+guard: it skips hooks but forces API-key auth and never reads OAuth.)
 
 ## Error handling
 
@@ -268,10 +281,11 @@ driver; it must never block, slow, or break the coding loop.
 |---|---|
 | Bridge down | Hook's `curl --max-time 1` is backgrounded; hook exits 0 regardless |
 | `GET /buddy/status` fails/times out | Treat as **buddy off** — fall through to the reflexive path |
-| `claude -p` timeout/error | Log, release pending slot, no reaction |
+| Gemini call timeout/error | Log, release pending slot, no reaction |
 | Malformed or over-long JSON | Discard; never speak a partial line |
 | TTS fails | Play the emotion move silently — body language survives |
 | Persona missing/corrupt | Log; re-hatch on next `/buddy` |
+| `GEMINI_API_KEY` unset | Buddy stays dormant; log once, fall through to reflexive |
 | Robot disconnected | Existing queue-worker error path handles it |
 
 ## Testing
@@ -315,21 +329,31 @@ the backgrounded `curl --max-time 1` plus the 60s-cached status check is the ent
 it must return before doing anything else. The unrelated `orca` and `moshi-hook` entries on
 these events are left untouched.
 
-## Assumptions to verify before implementing
+## Assumptions — verified 2026-08-11
 
-These are unverified CLI behaviors the design leans on. Each is cheap to check and belongs at
-the front of the implementation plan.
+Checked empirically against Claude Code 2.1.227 and the repo `.venv`:
 
-1. **`--allowedTools ""`** — confirm an empty value denies all tools rather than being rejected
-   as a malformed flag. `--max-turns 1` may be the simpler cage.
-2. **`--output-format json`** wraps model text in a result envelope, so the `{line, mood}`
-   object arrives as a **string inside that envelope** — parsing is two-layer.
-3. **No JSON-schema flag exists for `claude -p`.** Unlike the original's API call, the hatch
-   schema is prompt-and-parse, so persona generation needs validation and a retry.
-4. **`PostToolUse` / `PostToolUseFailure` payload contents** — confirm they expose the Bash
-   `command` text and failure state. If exit codes are not recoverable from the payload, the
-   red→green signal needs a different source; this is the only item that could ripple back
-   into the design.
+| Assumption | Result |
+|---|---|
+| `PostToolUse` / `PostToolUseFailure` expose command + failure state | ✅ `tool_name`, `tool_input`, `tool_response`, `session_id`, `transcript_path` all present — red→green has a source |
+| `google-genai` supports structured output | ✅ `.venv` has `response_schema`, `response_mime_type`, `system_instruction`, `max_output_tokens` |
+| `claude -p` cost/latency acceptable | ❌ **$0.032 and ~11 s per reaction** — caused the switch to Gemini |
+| Model respects a prompt-only length limit | ❌ Returned 147 chars against a 120-char instruction — cap must be schema-enforced |
+
+Findings that no longer apply after the engine switch, kept for the record: `--allowedTools ""`
+is accepted and denies all tools; `--output-format json` exposes a **top-level parsed
+`structured_output` object** (single-layer parsing, not two); and `--json-schema` does exist,
+contrary to an earlier assumption.
+
+### Still to verify at implementation start
+
+1. **`GEMINI_API_KEY` provenance.** It is not in the shell profile and there is no `.env` —
+   the bridge is launched with it supplied some other way. Buddy needs the same key, so
+   establish where it comes from before wiring anything.
+2. **Live Gemini latency and cost** for this prompt shape. The table above is estimated, not
+   measured — no key was available at design time. Measure on the first real call.
+3. **`response_schema` enforcement of `maxLength`.** Confirm Gemini honors it rather than
+   treating it as advisory. If advisory, the discard backstop carries the whole cap.
 
 ## Command surface
 
