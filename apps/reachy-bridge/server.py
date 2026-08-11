@@ -130,7 +130,7 @@ class BridgeState:
         self.queue.put(PlayRequest(category=category, tts_text=tts_text, event="buddy"))
 
     def _buddy_robot_busy(self) -> bool:
-        """True when the robot is mid-emotion or in a live voice-chat session.
+        """Report whether the robot is mid-emotion or in a live voice-chat session.
 
         A paused session does not count: pause_session() leaves session_active
         True and sets is_paused True, so checking session_active alone would
