@@ -1554,11 +1554,18 @@ Add a method to `BridgeState`:
         self.queue.put(PlayRequest(category=category, tts_text=tts_text, event="buddy"))
 
     def _buddy_robot_busy(self) -> bool:
-        """True when the robot is mid-emotion or in an active voice-chat session."""
+        """True when the robot is mid-emotion or in a live voice-chat session.
+
+        A paused session does not count: pause_session() leaves session_active
+        True and sets is_paused True, so checking session_active alone would
+        keep the buddy silent forever after the first gaze-triggered chat.
+        """
         if self.emotion_playing.is_set():
             return True
         vc = self.voice_chat
-        return bool(vc and getattr(vc, "session_active", False))
+        if vc is None:
+            return False
+        return bool(vc.session_active and not vc.is_paused)
 ```
 
 At the end of `BridgeState.start()`, after `self.face_tracker.start()`:
