@@ -459,6 +459,7 @@ Expected: FAIL with `ModuleNotFoundError: No module named 'buddy.tracker'`
 import logging
 import random
 import re
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -768,6 +769,8 @@ class BuddyGovernor:
         self.last_reaction_at: Optional[float] = None
         self._pending = False
         self._sessions: dict[str, float] = {}
+        # RLock, not Lock: admit() calls cooldown_remaining(), which is also guarded.
+        self._lock = threading.RLock()
 
     def note_session(self, session_id: str) -> None:
         """Record activity so attribution can tell single- from multi-session."""
@@ -786,17 +789,19 @@ class BuddyGovernor:
 
     def admit(self, *, muted: bool, robot_busy: bool, force: bool = False) -> bool:
         """Claim the pending slot if allowed. Caller must release() afterwards."""
-        if muted or robot_busy or self._pending:
-            return False
-        if not force and self.cooldown_remaining() > 0:
-            return False
-        self._pending = True
-        self.last_reaction_at = self._clock()
-        return True
+        with self._lock:
+            if muted or robot_busy or self._pending:
+                return False
+            if not force and self.cooldown_remaining() > 0:
+                return False
+            self._pending = True
+            self.last_reaction_at = self._clock()
+            return True
 
     def release(self) -> None:
         """Free the pending slot once a reaction finishes or fails."""
-        self._pending = False
+        with self._lock:
+            self._pending = False
 ```
 
 - [ ] **Step 4: Run to verify they pass**
@@ -1136,6 +1141,13 @@ git commit -m "feat: add buddy reaction generation via Gemini Flash"
   - `init_buddy(service: BuddyService) -> None` — module-level injection used by `server.py`
 
 `enqueue(category: str, tts_text: str) -> None` and `robot_busy() -> bool` are injected callables so tests need neither FastAPI state nor a robot.
+
+**The route handlers are deliberately sync `def`, not `async def`.** `handle_event` performs a
+blocking Gemini call (~1-2s). Inside an `async def` handler that would block the FastAPI event
+loop and stall every other bridge endpoint — `/play`, `/status`, `/tracking/*` — for the
+duration of each buddy reaction. Declaring the handlers `def` makes FastAPI run them in its
+threadpool instead. This is also why `BuddyGovernor` is lock-guarded: the threadpool means
+`admit()` and `release()` genuinely run on different threads.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1505,7 +1517,7 @@ def init_buddy(service: BuddyService) -> None:
 
 
 @router.post("/event")
-async def buddy_event(event: dict) -> dict:
+def buddy_event(event: dict) -> dict:
     """Receive a raw Claude Code hook payload."""
     if _service is None:
         return {"status": "unavailable"}
@@ -1513,7 +1525,7 @@ async def buddy_event(event: dict) -> dict:
 
 
 @router.post("/pet")
-async def buddy_pet() -> dict:
+def buddy_pet() -> dict:
     """Force a reaction."""
     if _service is None:
         return {"status": "unavailable"}
@@ -1521,7 +1533,7 @@ async def buddy_pet() -> dict:
 
 
 @router.post("/hatch")
-async def buddy_hatch() -> dict:
+def buddy_hatch() -> dict:
     """Create the persona if absent."""
     if _service is None:
         return {"status": "unavailable"}
@@ -1529,7 +1541,7 @@ async def buddy_hatch() -> dict:
 
 
 @router.post("/mute")
-async def buddy_mute(req: MuteRequest) -> dict:
+def buddy_mute(req: MuteRequest) -> dict:
     """Mute or unmute."""
     if _service is None:
         return {"status": "unavailable"}
@@ -1537,7 +1549,7 @@ async def buddy_mute(req: MuteRequest) -> dict:
 
 
 @router.get("/status")
-async def buddy_status() -> dict:
+def buddy_status() -> dict:
     """Report hatch state, mute state, and cooldown."""
     if _service is None:
         return {"hatched": False, "active": False, "muted": False}
