@@ -3,6 +3,7 @@
 import logging
 import random
 import re
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
@@ -151,32 +152,39 @@ class BuddyGovernor:
         self.last_reaction_at: Optional[float] = None
         self._pending = False
         self._sessions: dict[str, float] = {}
+        self._lock = threading.RLock()
 
     def note_session(self, session_id: str) -> None:
         """Record activity so attribution can tell single- from multi-session."""
-        self._sessions[session_id] = self._clock()
+        with self._lock:
+            self._sessions[session_id] = self._clock()
 
     def ambiguous(self) -> bool:
         """True when 2+ sessions were active within the attribution window."""
-        cutoff = self._clock() - BUDDY_TUNING["attribution_window_seconds"]
-        return sum(1 for seen in self._sessions.values() if seen >= cutoff) >= 2
+        with self._lock:
+            cutoff = self._clock() - BUDDY_TUNING["attribution_window_seconds"]
+            return sum(1 for seen in self._sessions.values() if seen >= cutoff) >= 2
 
     def cooldown_remaining(self) -> float:
-        if self.last_reaction_at is None:
-            return 0.0
-        elapsed = self._clock() - self.last_reaction_at
-        return max(0.0, BUDDY_TUNING["cooldown_seconds"] - elapsed)
+        """Time remaining on the global cooldown, or 0.0 if expired or never started."""
+        with self._lock:
+            if self.last_reaction_at is None:
+                return 0.0
+            elapsed = self._clock() - self.last_reaction_at
+            return max(0.0, BUDDY_TUNING["cooldown_seconds"] - elapsed)
 
     def admit(self, *, muted: bool, robot_busy: bool, force: bool = False) -> bool:
         """Claim the pending slot if allowed. Caller must release() afterwards."""
-        if muted or robot_busy or self._pending:
-            return False
-        if not force and self.cooldown_remaining() > 0:
-            return False
-        self._pending = True
-        self.last_reaction_at = self._clock()
-        return True
+        with self._lock:
+            if muted or robot_busy or self._pending:
+                return False
+            if not force and self.cooldown_remaining() > 0:
+                return False
+            self._pending = True
+            self.last_reaction_at = self._clock()
+            return True
 
     def release(self) -> None:
         """Free the pending slot once a reaction finishes or fails."""
-        self._pending = False
+        with self._lock:
+            self._pending = False
