@@ -17,7 +17,8 @@ from buddy.routes import BuddyService, init_buddy
 from buddy.routes import router as buddy_router
 from face_tracker import FaceTracker
 from fastapi import FastAPI
-from pydantic import BaseModel
+from routes import EMOTION_CATEGORIES, PlayRequest, init_routes
+from routes import router as bridge_router
 from tts import generate_speech
 from voice_chat import VoiceChat
 
@@ -43,23 +44,6 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="Reachy Mini Bridge", version="1.0.0")
 
 EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
-
-EMOTION_CATEGORIES: dict[str, list[str]] = {
-    "idle": ["boredom1", "boredom2", "tired1", "indifferent1", "sleep1"],
-    "attention": ["inquiring1", "inquiring2", "curious1", "attentive1", "attentive2"],
-    "success": ["success1", "success2", "enthusiastic1", "proud1", "cheerful1"],
-    "greeting": ["welcoming1", "welcoming2", "enthusiastic2", "helpful1"],
-}
-
-
-class PlayRequest(BaseModel):
-    """Request to play an emotion with optional voice."""
-
-    emotion: Optional[str] = None
-    category: Optional[str] = None
-    voice_file: Optional[str] = None
-    tts_text: Optional[str] = None
-    event: Optional[str] = None
 
 
 class BridgeState:
@@ -214,6 +198,7 @@ class BridgeState:
 
 
 state = BridgeState()
+init_routes(state)
 
 
 @asynccontextmanager
@@ -225,117 +210,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app.router.lifespan_context = lifespan
 app.include_router(buddy_router)
-
-
-@app.post("/play")
-async def play(req: PlayRequest) -> dict:
-    """Queue an emotion + optional voice for playback."""
-    if not req.emotion and not req.category and not req.voice_file and not req.tts_text:
-        return {"status": "error", "message": "Provide at least one of: emotion, category, voice_file, tts_text"}
-
-    state.queue.put(req)
-    emotion = state._resolve_emotion(req)
-    return {
-        "status": "queued",
-        "queue_depth": state.queue.qsize(),
-        "emotion": emotion,
-        "has_voice": bool(req.voice_file or req.tts_text),
-    }
-
-
-@app.get("/status")
-async def get_status() -> dict:
-    """Get bridge service status."""
-    return {
-        "connected": state.mini is not None,
-        "queue_depth": state.queue.qsize(),
-        "currently_playing": state.currently_playing,
-        "running": state.running,
-    }
-
-
-@app.get("/tracking/status")
-async def tracking_status() -> dict:
-    """Get face tracking status."""
-    tracker = state.face_tracker
-    if not tracker:
-        return {"enabled": False, "face_detected": False, "fps": 0.0, "paused_for_emotion": False, "looking_at_camera": False, "gaze_confidence": 0.0}
-    return {
-        "enabled": tracker.enabled,
-        "face_detected": tracker.face_detected,
-        "fps": round(tracker.fps, 1),
-        "paused_for_emotion": tracker.paused_for_emotion,
-        "looking_at_camera": tracker.looking_at_camera,
-        "gaze_confidence": tracker.gaze_confidence,
-    }
-
-
-@app.post("/tracking/enable")
-async def tracking_enable() -> dict:
-    """Enable face tracking."""
-    if state.face_tracker:
-        state.face_tracker.enable()
-    return {"status": "enabled"}
-
-
-@app.post("/tracking/disable")
-async def tracking_disable() -> dict:
-    """Disable face tracking."""
-    if state.face_tracker:
-        state.face_tracker.disable()
-    return {"status": "disabled"}
-
-
-@app.get("/voice-chat/status")
-async def voice_chat_status() -> dict:
-    """Get voice chat session status."""
-    vc = state.voice_chat
-    if not vc:
-        return {"session_active": False, "is_paused": False, "is_listening": False, "is_thinking": False, "is_speaking": False, "turn_count": 0}
-    return {
-        "session_active": vc.session_active,
-        "is_paused": vc.is_paused,
-        "is_listening": vc.is_listening,
-        "is_thinking": vc.is_thinking,
-        "is_speaking": vc.is_speaking,
-        "turn_count": vc.turn_count,
-    }
-
-
-@app.post("/voice-chat/start")
-async def voice_chat_start() -> dict:
-    """Manually start a voice chat session (for testing without camera)."""
-    if not state.voice_chat:
-        return {"status": "error", "message": "Voice chat not initialized"}
-    state.voice_chat.start_session()
-    return {"status": "started"}
-
-
-@app.post("/voice-chat/pause")
-async def voice_chat_pause() -> dict:
-    """Pause the voice chat session (keeps Gemini connection alive)."""
-    if not state.voice_chat:
-        return {"status": "error", "message": "Voice chat not initialized"}
-    state.voice_chat.pause_session()
-    return {"status": "paused"}
-
-
-@app.post("/voice-chat/stop")
-async def voice_chat_stop() -> dict:
-    """Fully stop and tear down the voice chat session."""
-    if not state.voice_chat:
-        return {"status": "error", "message": "Voice chat not initialized"}
-    state.voice_chat.stop_session()
-    return {"status": "stopped"}
-
-
-@app.get("/emotions")
-async def list_emotions() -> dict:
-    """List available emotions and categories."""
-    return {
-        "categories": EMOTION_CATEGORIES,
-        "all_emotions": state.emotions.list_moves() if state.emotions else [],
-    }
+app.include_router(bridge_router)
 
 
 if __name__ == "__main__":
