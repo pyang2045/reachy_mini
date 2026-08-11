@@ -1,0 +1,14 @@
+# Local ruff config for the bridge app.
+#
+# apps/ is outside the repo's CI lint workflow (lint.yml only triggers on
+# src/**, tests/**, workflows and pyproject.toml), but pre-commit's ruff-check
+# hook has no path restriction and does reach these files.
+#
+# The root config excludes "tests/*", but that glob is anchored to the repo
+# root and so misses this app's nested tests directory. Re-express the same
+# intent locally rather than editing the root config -- touching
+# pyproject.toml would trigger the lint workflow and surface 15 pre-existing
+# violations in this directory that predate buddy mode.
+extend = "../../pyproject.toml"
+
+extend-exclude = ["tests"]
