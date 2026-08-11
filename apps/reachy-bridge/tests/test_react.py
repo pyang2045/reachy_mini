@@ -3,6 +3,7 @@ import json
 from buddy.react import (
     MOODS,
     build_prompt,
+    hatch_persona,
     parse_reaction,
     read_transcript_tail,
 )
@@ -55,7 +56,9 @@ def test_all_moods_are_accepted():
 
 
 def test_prompt_includes_persona_and_reason():
-    prompt = build_prompt(PERSONA, Signal("fail_streak", {"count": 3}), "some transcript")
+    prompt = build_prompt(
+        PERSONA, Signal("fail_streak", {"count": 3}), "some transcript"
+    )
 
     assert "Pip" in prompt
     assert "dry and fatalistic" in prompt
@@ -87,3 +90,66 @@ def test_transcript_tail_handles_missing_file():
 
 def test_transcript_tail_handles_none():
     assert read_transcript_tail(None) == ""
+
+
+class FakeClient:
+    """Minimal fake Gemini client for testing hatch_persona."""
+
+    def __init__(self, text):
+        self._text = text
+        self.models = self
+
+    def generate_content(self, **kwargs):
+        """Return a fake response with the configured text."""
+        return type("R", (), {"text": self._text})()
+
+
+def test_hatch_returns_persona_from_valid_json():
+    client = FakeClient(json.dumps({"name": "Pip", "personality": "dry"}))
+
+    result = hatch_persona(client)
+
+    assert result is not None
+    assert result.name == "Pip"
+    assert result.personality == "dry"
+
+
+def test_hatch_returns_none_on_empty_name():
+    client = FakeClient(json.dumps({"name": "  ", "personality": "dry"}))
+
+    result = hatch_persona(client)
+
+    assert result is None
+
+
+def test_hatch_returns_none_on_empty_personality():
+    client = FakeClient(json.dumps({"name": "Pip", "personality": "  "}))
+
+    result = hatch_persona(client)
+
+    assert result is None
+
+
+def test_hatch_truncates_overlong_fields():
+    client = FakeClient(
+        json.dumps(
+            {
+                "name": "x" * 50,
+                "personality": "y" * 300,
+            }
+        )
+    )
+
+    result = hatch_persona(client)
+
+    assert result is not None
+    assert len(result.name) == 32
+    assert len(result.personality) == 200
+
+
+def test_hatch_returns_none_on_malformed_json():
+    client = FakeClient("{garbage")
+
+    result = hatch_persona(client)
+
+    assert result is None
