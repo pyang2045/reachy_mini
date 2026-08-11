@@ -13,6 +13,8 @@ from typing import AsyncIterator, Optional
 
 import numpy as np
 import soundfile as sf
+from buddy.routes import BuddyService, init_buddy
+from buddy.routes import router as buddy_router
 from face_tracker import FaceTracker
 from fastapi import FastAPI
 from pydantic import BaseModel
@@ -95,6 +97,21 @@ class BridgeState:
         )
         self.face_tracker.start()
 
+        def _make_client():
+            from google import genai
+
+            api_key = os.environ["GEMINI_API_KEY"]
+            return genai.Client(api_key=api_key)
+
+        init_buddy(
+            BuddyService(
+                enqueue=self._buddy_enqueue,
+                robot_busy=self._buddy_robot_busy,
+                client_factory=_make_client,
+            )
+        )
+        logger.info("Buddy mode initialised")
+
         # Queue startup sequence
         self.queue.put(PlayRequest(category="greeting", event="startup"))
         logger.info("Bridge service ready")
@@ -107,6 +124,24 @@ class BridgeState:
             self.face_tracker.stop()
         if self.mini:
             self.mini.__exit__(None, None, None)
+
+    def _buddy_enqueue(self, category: str, tts_text: str) -> None:
+        """Queue a buddy reaction as an ordinary play request."""
+        self.queue.put(PlayRequest(category=category, tts_text=tts_text, event="buddy"))
+
+    def _buddy_robot_busy(self) -> bool:
+        """True when the robot is mid-emotion or in a live voice-chat session.
+
+        A paused session does not count: pause_session() leaves session_active
+        True and sets is_paused True, so checking session_active alone would
+        keep the buddy silent forever after the first gaze-triggered chat.
+        """
+        if self.emotion_playing.is_set():
+            return True
+        vc = self.voice_chat
+        if vc is None:
+            return False
+        return bool(vc.session_active and not vc.is_paused)
 
     def _resolve_emotion(self, req: PlayRequest) -> Optional[str]:
         """Resolve a PlayRequest to a specific emotion name."""
@@ -189,6 +224,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app.router.lifespan_context = lifespan
+app.include_router(buddy_router)
 
 
 @app.post("/play")
