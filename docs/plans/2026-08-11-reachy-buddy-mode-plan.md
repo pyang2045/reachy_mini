@@ -974,8 +974,8 @@ REACTION_SCHEMA: dict[str, Any] = {
 HATCH_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "name": {"type": "string", "maxLength": 32},
-        "personality": {"type": "string", "maxLength": 200},
+        "name": {"type": "string", "minLength": 1, "maxLength": 32},
+        "personality": {"type": "string", "minLength": 1, "maxLength": 200},
     },
     "required": ["name", "personality"],
 }
@@ -1100,9 +1100,16 @@ def hatch_persona(client: Any) -> Optional[Persona]:
         return None
     try:
         data = json.loads(raw)
+        # A bad hatch conditions every future reaction for the persona's whole
+        # lifetime, so guard emptiness the same way parse_reaction does.
+        name = str(data["name"]).strip()[:32]
+        personality = str(data["personality"]).strip()[:200]
+        if not name or not personality:
+            logger.warning("[buddy] hatch returned empty name or personality")
+            return None
         return Persona(
-            name=str(data["name"])[:32],
-            personality=str(data["personality"])[:200],
+            name=name,
+            personality=personality,
             hatched_at=datetime.now(timezone.utc).isoformat(),
         )
     except (json.JSONDecodeError, KeyError, TypeError) as e:
