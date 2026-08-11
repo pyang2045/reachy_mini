@@ -1920,6 +1920,11 @@ Start the bridge with `GEMINI_API_KEY` set, then:
 5. Immediately trigger another fail-streak — silence (cooldown).
 6. `/buddy off`, then finish a turn — the old reflexive emotion plays instead.
 7. `/buddy on` — buddy resumes.
+8. **Carried ⚠️ from Task 8:** fire one hook event, wait a few seconds, then check the
+   bridge log for the `POST /buddy/event`. This is the only way to confirm Claude Code's
+   hook runner does not reap the process group and silently kill the backgrounded `curl`.
+   A stub-bridge test already confirmed the backgrounded POST survives the hook process
+   exiting when invoked from a normal shell; what remains untested is the runner itself.
 
 Record measured reaction latency and, if available, cost. The design's
 ~1–2 s / ~$0.0005 figures are **estimates** and this is the first real measurement.
