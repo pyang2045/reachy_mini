@@ -141,3 +141,42 @@ class SessionTracker:
         if self._rand() < BUDDY_TUNING["end_of_turn_probability"]:
             return Signal("end_of_turn")
         return None
+
+
+class BuddyGovernor:
+    """Global gate protecting the robot as a single shared resource."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self.last_reaction_at: Optional[float] = None
+        self._pending = False
+        self._sessions: dict[str, float] = {}
+
+    def note_session(self, session_id: str) -> None:
+        """Record activity so attribution can tell single- from multi-session."""
+        self._sessions[session_id] = self._clock()
+
+    def ambiguous(self) -> bool:
+        """True when 2+ sessions were active within the attribution window."""
+        cutoff = self._clock() - BUDDY_TUNING["attribution_window_seconds"]
+        return sum(1 for seen in self._sessions.values() if seen >= cutoff) >= 2
+
+    def cooldown_remaining(self) -> float:
+        if self.last_reaction_at is None:
+            return 0.0
+        elapsed = self._clock() - self.last_reaction_at
+        return max(0.0, BUDDY_TUNING["cooldown_seconds"] - elapsed)
+
+    def admit(self, *, muted: bool, robot_busy: bool, force: bool = False) -> bool:
+        """Claim the pending slot if allowed. Caller must release() afterwards."""
+        if muted or robot_busy or self._pending:
+            return False
+        if not force and self.cooldown_remaining() > 0:
+            return False
+        self._pending = True
+        self.last_reaction_at = self._clock()
+        return True
+
+    def release(self) -> None:
+        """Free the pending slot once a reaction finishes or fails."""
+        self._pending = False
