@@ -477,7 +477,9 @@ BUDDY_TUNING: dict[str, float] = {
     "max_line_chars": 120,
 }
 
-TEST_CMD_PATTERN = re.compile(r"\b(pytest|npm (run )?test|cargo test|go test|ruff|mypy)\b")
+TEST_CMD_PATTERN = re.compile(
+    r"\b(pytest|npm (run )?test|cargo test|go test|ruff|mypy)\b"
+)
 
 EDIT_TOOLS = {"Edit", "Write", "NotebookEdit"}
 
@@ -504,7 +506,8 @@ class SessionTracker:
         self._rand = rand
         self.last_seen = clock()
         self._fail_streak = 0
-        self._failed_test_cmd = False
+        self._red_cmd: Optional[str] = None
+        self._red_count = 0
         self._edits: Counter[str] = Counter()
         self._turn_started: Optional[float] = None
 
@@ -545,10 +548,15 @@ class SessionTracker:
         return str(tool_input.get("command", ""))
 
     def _on_failure(self, event: dict[str, Any]) -> Optional[Signal]:
-        self._fail_streak += 1
-        if TEST_CMD_PATTERN.search(self._command(event)):
-            self._failed_test_cmd = True
+        command = self._command(event)
+        if TEST_CMD_PATTERN.search(command):
+            if command == self._red_cmd:
+                self._red_count += 1
+            else:
+                self._red_cmd = command
+                self._red_count = 1
 
+        self._fail_streak += 1
         if self._fail_streak >= BUDDY_TUNING["fail_streak_threshold"]:
             count = self._fail_streak
             self._fail_streak = 0
@@ -568,12 +576,16 @@ class SessionTracker:
                     return Signal("repeat_edit", {"file": path, "count": count})
             return None
 
-        was_red = self._fail_streak >= 2 and self._failed_test_cmd
-        is_test = bool(TEST_CMD_PATTERN.search(self._command(event)))
+        command = self._command(event)
         self._fail_streak = 0
-        if was_red and is_test:
-            self._failed_test_cmd = False
-            return Signal("red_to_green")
+
+        # red_to_green is keyed to the SPECIFIC failing command and is
+        # deliberately independent of _fail_streak: a streak that already fired
+        # fail_streak must still be able to report the eventual fix.
+        if self._red_cmd is not None and command == self._red_cmd:
+            count, self._red_cmd, self._red_count = self._red_count, None, 0
+            if count >= 2:
+                return Signal("red_to_green", {"failures": count})
         return None
 
     def _on_stop(self) -> Optional[Signal]:
