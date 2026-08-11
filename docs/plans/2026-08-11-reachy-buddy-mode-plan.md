@@ -19,7 +19,16 @@
 - **Line cap is 120 chars**, enforced in `response_schema` as `maxLength` *and* re-checked in code.
 - **Transcript tail cap is 5000 chars.**
 - **Emotion categories are exactly** `idle`, `attention`, `success`, `greeting` — reuse `EMOTION_CATEGORIES` from `server.py`; do not invent new ones.
-- Ruff config: line length and import sorting follow the repo root `pyproject.toml`.
+- **Ruff scope:** buddy *source* (`apps/reachy-bridge/buddy/`, `server.py`) must pass
+  `ruff check --select I --select D --ignore D203 --ignore D213` at line length 88.
+  `apps/reachy-bridge/tests/` is EXCLUDED via `apps/reachy-bridge/.ruff.toml`, mirroring the
+  root config's existing `tests/*` exclusion (that glob is root-anchored and misses this
+  nested path). Do not edit the root `pyproject.toml` to achieve this — it is in `lint.yml`'s
+  path filter, so touching it triggers a repo-wide lint that surfaces 15 pre-existing
+  violations in `apps/` predating buddy mode.
+- Pre-existing D/I violations in `server.py`, `face_tracker.py` and `voice_chat.py` are OUT
+  OF SCOPE — do not fix them. `face_tracker.py:171` also carries two F841 unused locals
+  (`r00`, `r10`), noted for the owner, not for this plan.
 
 ---
 
