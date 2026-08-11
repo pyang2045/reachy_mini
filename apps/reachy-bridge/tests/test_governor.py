@@ -1,3 +1,5 @@
+import threading
+
 from buddy.tracker import BUDDY_TUNING, BuddyGovernor
 
 
@@ -108,3 +110,25 @@ def test_cooldown_is_global_across_sessions():
             g.release()
 
     assert admitted == 1
+
+
+def test_concurrent_admits_only_one_succeeds():
+    """Verify that only one thread can claim the pending slot under contention."""
+    g = BuddyGovernor()  # Use real time.monotonic for thread safety
+    results = []
+    barrier = threading.Barrier(20)
+
+    def try_admit():
+        barrier.wait()  # Synchronize all threads to call admit() simultaneously
+        result = g.admit(muted=False, robot_busy=False)
+        results.append(result)
+
+    threads = [threading.Thread(target=try_admit) for _ in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    # Exactly one thread should have been admitted
+    assert results.count(True) == 1
+    assert results.count(False) == 19
