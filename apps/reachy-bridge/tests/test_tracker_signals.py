@@ -172,3 +172,61 @@ def test_unknown_event_is_ignored():
 
 def test_malformed_event_does_not_raise():
     assert tracker().observe({}) is None
+
+
+def test_red_to_green_fires_after_long_fail_streak():
+    """Bug 2 regression: red_to_green should survive a 3+ streak."""
+    t = tracker()
+    t.observe(failure(command="pytest tests/"))
+    t.observe(failure(command="pytest tests/"))
+
+    signal = t.observe(failure(command="pytest tests/"))
+    assert signal is not None
+    assert signal.reason == "fail_streak"
+    assert signal.detail["count"] == 3
+
+    signal = t.observe(success(command="pytest tests/"))
+    assert signal is not None
+    assert signal.reason == "red_to_green"
+    assert signal.detail["failures"] == 3
+
+
+def test_unrelated_failures_do_not_fake_red_to_green():
+    """Bug 1 regression: _red_cmd should not resurrect on unrelated failures."""
+    t = tracker()
+    t.observe(failure(command="pytest tests/"))
+    t.observe(failure(command="pytest tests/"))
+    t.observe(success(tool="Read"))
+
+    t.observe(failure(command="git push"))
+    t.observe(failure(command="git push"))
+
+    signal = t.observe(success(command="pytest tests/"))
+    assert signal is not None
+    assert signal.reason == "red_to_green"
+
+    signal = t.observe(success(command="git push"))
+    assert signal is None
+
+
+def test_single_failure_then_success_does_not_fire():
+    """red_to_green needs >= 2 failures."""
+    t = tracker()
+    t.observe(failure(command="pytest tests/"))
+
+    signal = t.observe(success(command="pytest tests/"))
+    assert signal is None
+
+
+def test_different_test_command_resets_red_tracking():
+    """Switching to a different test command resets _red_cmd."""
+    t = tracker()
+    t.observe(failure(command="pytest tests/"))
+
+    t.observe(failure(command="mypy src/"))
+    t.observe(failure(command="mypy src/"))
+
+    signal = t.observe(success(command="mypy src/"))
+    assert signal is not None
+    assert signal.reason == "red_to_green"
+    assert signal.detail["failures"] == 2
