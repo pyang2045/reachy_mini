@@ -46,6 +46,7 @@ class SessionTracker:
         clock: Callable[[], float] = time.monotonic,
         rand: Callable[[], float] = random.random,
     ) -> None:
+        """Initialize counters for a single session."""
         self.session_id = session_id
         self._clock = clock
         self._rand = rand
@@ -148,6 +149,7 @@ class BuddyGovernor:
     """Global gate protecting the robot as a single shared resource."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        """Initialize the governor with no pending reaction and no cooldown."""
         self._clock = clock
         self.last_reaction_at: Optional[float] = None
         self._pending = False
@@ -160,7 +162,7 @@ class BuddyGovernor:
             self._sessions[session_id] = self._clock()
 
     def ambiguous(self) -> bool:
-        """True when 2+ sessions were active within the attribution window."""
+        """Report whether 2+ sessions were active within the attribution window."""
         with self._lock:
             cutoff = self._clock() - BUDDY_TUNING["attribution_window_seconds"]
             return sum(1 for seen in self._sessions.values() if seen >= cutoff) >= 2
