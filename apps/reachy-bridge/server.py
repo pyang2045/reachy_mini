@@ -46,6 +46,26 @@ app = FastAPI(title="Reachy Mini Bridge", version="1.0.0")
 EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
 
 
+def _make_gemini_client():
+    """Build the Gemini client used by buddy mode.
+
+    ``HttpOptions.timeout`` is in MILLISECONDS -- the SDK divides it by
+    1000 before handing it to httpx. Left at the SDK default (``None``),
+    a hung request waits forever: ``_react``'s ``finally`` never runs, the
+    governor's pending slot never releases, and the buddy goes silently
+    dead until the process restarts. 10_000 is the design's hard 10s
+    timeout, and setting it here (not per-call) also covers hatch_persona.
+    """
+    from google import genai
+    from google.genai import types
+
+    api_key = os.environ["GEMINI_API_KEY"]
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=10_000),  # milliseconds
+    )
+
+
 class BridgeState:
     """Holds the persistent SDK connection, emotion library, and work queue."""
 
@@ -81,17 +101,11 @@ class BridgeState:
         )
         self.face_tracker.start()
 
-        def _make_client():
-            from google import genai
-
-            api_key = os.environ["GEMINI_API_KEY"]
-            return genai.Client(api_key=api_key)
-
         init_buddy(
             BuddyService(
                 enqueue=self._buddy_enqueue,
                 robot_busy=self._buddy_robot_busy,
-                client_factory=_make_client,
+                client_factory=_make_gemini_client,
             )
         )
         logger.info("Buddy mode initialised")
