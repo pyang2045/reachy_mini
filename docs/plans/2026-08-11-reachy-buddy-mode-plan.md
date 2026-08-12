@@ -1768,6 +1768,19 @@ CACHE_TTL=60
 
 input=$(cat)
 
+# Notification is ALWAYS handled by the reflexive hook, before the active check.
+# A permission_prompt notification speaks "Hey, I need your approval to continue" --
+# a functional signal that Claude is blocked. Letting buddy supersede it would make
+# permission prompts silent whenever buddy was on. Cost: buddy never sees idle_prompt
+# either, so SessionTracker's idle_return signal is currently unreachable.
+hook_event=$(printf '%s' "$input" | jq -r '.hook_event_name // ""' 2>/dev/null)
+if [ "$hook_event" = "Notification" ]; then
+    if [ -x "$HOME/.claude/hooks/reachy-emotion-hook.sh" ]; then
+        printf '%s' "$input" | "$HOME/.claude/hooks/reachy-emotion-hook.sh"
+    fi
+    exit 0
+fi
+
 # Refresh the cached on/off answer at most once a minute.
 now=$(date +%s)
 cached_at=0

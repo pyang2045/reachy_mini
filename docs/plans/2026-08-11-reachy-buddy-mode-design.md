@@ -177,7 +177,7 @@ flowchart TD
 | Repeat edits, one file | ≥ 4 in a turn | `PostToolUse` on Edit/Write |
 | Long turn | > 3 min | `UserPromptSubmit` → `Stop` delta |
 | Red → green | same command failed ≥ 2, then succeeds | Bash tool exit codes, command matching `TEST_CMD_PATTERN` |
-| Idle return | — | existing `idle_prompt` Notification |
+| ~~Idle return~~ | — | **Removed.** See below. |
 | Plain end-of-turn | 1-in-5 roll | `Stop` |
 
 ### Stage 2 — governor (global)
@@ -199,6 +199,21 @@ ephemeral — a dropped one costs nothing, a late one is actively confusing.
 
 The `robot busy` check is equally load-bearing: a buddy that talks over your own voice-chat
 conversation with the robot would be genuinely irritating.
+
+### Notification events never reach buddy
+
+`Notification` is forwarded to `reachy-emotion-hook.sh` unconditionally, *before* the
+buddy-active check. The reason is a functional one: a `permission_prompt` notification today
+speaks "Hey, I need your approval to continue." That announcement tells the human, possibly from
+another room, that Claude is blocked. Letting buddy supersede `Notification` would have made
+permission prompts silent whenever buddy was on — a regression the per-task reviews could not see,
+because it only appears when the tracker, the hook, and the reflexive script are read together.
+
+The cost of that choice: buddy loses its only source of idle events, so the `idle_return` signal
+is unreachable. It is retained in `SessionTracker` as dead code pending a future non-Notification
+source (the face tracker's gaze-unlock is the obvious candidate). Splitting by notification title
+— permission to the reflexive hook, idle to buddy — would recover it, at the cost of parsing the
+title in the hook before routing.
 
 `TEST_CMD_PATTERN` is a regex over the Bash tool's `command` field, defaulting to
 `\b(pytest|npm (run )?test|cargo test|go test|ruff|mypy)\b`. Commands that do not match are
@@ -326,7 +341,7 @@ when buddy is off. Two events are new.
 |---|---|---|---|
 | `Stop` | `reachy-emotion-hook.sh` | `reachy-buddy-hook.sh` | Replaced |
 | `UserPromptSubmit` | `reachy-emotion-hook.sh` | `reachy-buddy-hook.sh` | Replaced; starts the turn timer |
-| `Notification` (`idle_prompt\|permission_prompt`) | `reachy-emotion-hook.sh` | `reachy-buddy-hook.sh` | Replaced; matcher unchanged |
+| `Notification` (`idle_prompt\|permission_prompt`) | `reachy-emotion-hook.sh` | `reachy-buddy-hook.sh` | **Always forwarded to the reflexive hook**, before the active check |
 | `PostToolUse` | — | `reachy-buddy-hook.sh` | **New** — repeat-edit and red→green signals |
 | `PostToolUseFailure` | — | `reachy-buddy-hook.sh` | **New** — fail-streak signal |
 
