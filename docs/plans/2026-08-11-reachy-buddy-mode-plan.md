@@ -1907,10 +1907,14 @@ cp ~/.claude/settings.json ~/.claude/settings.json.pre-buddy
 
 In `~/.claude/settings.json`, within `hooks`:
 
-- `Stop`, `UserPromptSubmit`, `Notification` — change the command
+- `Stop`, `UserPromptSubmit` — change the command
   `~/.claude/hooks/reachy-emotion-hook.sh` to `~/.claude/hooks/reachy-buddy-hook.sh`.
-  Leave the `Notification` matcher (`idle_prompt|permission_prompt`) and all unrelated
-  `orca` / `moshi-hook` / `pushover-notify.sh` entries untouched.
+- **`Notification` is NOT repointed.** It keeps pointing at `reachy-emotion-hook.sh` so the
+  spoken "Hey, I need your approval to continue" announcement survives. Routing it through the
+  buddy hook to be forwarded would give identical behaviour with an extra hop, and would cost a
+  `jq` subprocess on every `PostToolUse` event just to detect notifications. Consequence:
+  buddy never sees idle events, so `SessionTracker.idle_return` is unreachable dead code.
+- Leave all unrelated `orca` / `moshi-hook` / `pushover-notify.sh` entries untouched.
 - Add `reachy-buddy-hook.sh` entries for `PostToolUse` and `PostToolUseFailure`, each with
   `"matcher": "*"` and `"timeout": 10`.
 

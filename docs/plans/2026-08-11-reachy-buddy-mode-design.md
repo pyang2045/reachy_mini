@@ -386,6 +386,98 @@ contrary to an earlier assumption.
 | `/buddy pet` | Force a reaction, bypassing cooldown |
 | `/buddy off` / `on` | Toggle mute; `off` restores today's reflexive emotions |
 
+## Disabling and removing
+
+Buddy mode touches three things outside this repo: `~/.claude/settings.json`,
+`~/.claude/hooks/reachy-buddy-hook.sh`, and `~/.claude/commands/buddy.md`. Git cannot revert
+any of them. There are four levels of undo, cheapest first.
+
+### Level 1 — mute it (seconds, reversible)
+
+```
+/buddy off
+```
+
+Or without the bridge running, edit `~/.claude/reachy-buddy.json` and set `"muted": true`.
+
+The hooks stay wired. `reachy-buddy-hook.sh` sees `active: false` from `GET /buddy/status` and
+falls through to `reachy-emotion-hook.sh`, so the robot goes back to exactly the reflexive
+emotions it played before buddy mode. `/buddy on` re-enables.
+
+**This is the right answer for "buddy is annoying me today."**
+
+### Level 2 — stop the bridge (already the default state)
+
+If the bridge on :8100 is not running, the hook's status check fails, `active` is treated as
+`no`, and it falls through to the reflexive hook. Cost is a ~1s-bounded connect attempt once per
+60s per session, then ~18ms cached. Buddy is inert with zero configuration change.
+
+### Level 3 — unwire the hooks (restores pre-buddy Claude Code exactly)
+
+```bash
+cp ~/.claude/settings.json.pre-buddy ~/.claude/settings.json
+```
+
+That backup was written immediately before the wiring edit. Restoring it undoes all four
+changes at once. **Verify before relying on it:**
+
+```bash
+python3 -m json.tool ~/.claude/settings.json > /dev/null && echo VALID
+```
+
+If the backup is stale — because other settings changed since — do it surgically instead. Four
+edits, all under `hooks`:
+
+1. `Stop` → change `~/.claude/hooks/reachy-buddy-hook.sh` back to `~/.claude/hooks/reachy-emotion-hook.sh`
+2. `UserPromptSubmit` → same change
+3. `PostToolUse` → delete the whole group whose only hook is `reachy-buddy-hook.sh` (matcher `*`)
+4. `PostToolUseFailure` → delete the same kind of group
+
+Leave `Notification` alone — it was never repointed. Do not touch the `orca`, `moshi-hook` or
+`pushover-notify.sh` entries.
+
+Changes take effect for sessions started afterwards.
+
+### Level 4 — remove it completely
+
+After Level 3:
+
+```bash
+rm ~/.claude/hooks/reachy-buddy-hook.sh
+rm ~/.claude/commands/buddy.md
+rm ~/.claude/reachy-buddy.json          # the persona — deleting it means a NEW buddy on next hatch
+rm -f "${TMPDIR:-/tmp}/reachy-buddy-active"
+```
+
+Optionally `rm ~/.claude/settings.json.pre-buddy` once you are satisfied.
+
+The bridge itself (`apps/reachy-bridge`) predates buddy mode and should stay — deleting the
+`buddy/` package would break `server.py`'s imports. To strip buddy from the bridge, revert the
+`feat/buddy-mode` branch rather than deleting files by hand.
+
+### What each level leaves behind
+
+| Level | Robot reacts to Claude Code | Hooks wired | Files on disk |
+|---|---|---|---|
+| 1 — muted | Yes, reflexive emotions | Yes | All |
+| 2 — bridge down | No | Yes | All |
+| 3 — unwired | Yes, reflexive emotions | No buddy | All |
+| 4 — removed | Yes, reflexive emotions | No buddy | None |
+
+Note that levels 1, 3 and 4 all leave the robot reacting via `reachy-emotion-hook.sh`, which
+predates buddy mode. To silence the robot entirely, remove the `reachy-emotion-hook.sh` entries
+too, or stop the bridge.
+
+### Sanity check after any change
+
+```bash
+python3 -m json.tool ~/.claude/settings.json > /dev/null && echo "VALID JSON"
+echo '{"hook_event_name":"Stop","session_id":"t"}' | ~/.claude/hooks/reachy-buddy-hook.sh; echo "exit=$?"
+```
+
+The hook must exit 0. It is wired to `PostToolUse`, which fires on every tool call, so a hook
+that hangs or errors degrades every session on the machine.
+
 ## Explicitly out of scope for v1
 
 - `recent`-reaction dedup (the gate already makes reactions rare)
