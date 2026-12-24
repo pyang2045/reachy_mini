@@ -166,10 +166,11 @@ MOODS = (
 
 
 def check_moods(models: pet_models.LocalModels) -> None:
-    """Check that the pet's emotions fit what it hears, in one long chat."""
+    """Check that the pet's emotions fit what it hears, in three long chats."""
     right = calm = lines_said = 0
-    models.forget()
-    for said, fitting in MOODS:
+    for i, (said, fitting) in enumerate(MOODS * 3):
+        if i % len(MOODS) == 0:
+            models.forget()
         reader = script.ReplyReader()
         lines = []
         for piece in models.reply(
@@ -185,7 +186,7 @@ def check_moods(models: pet_models.LocalModels) -> None:
         calm += tags.count("calm")
         lines_said += len(tags)
         print(f"  {said}\n    -> " + " ".join(f"[{x.emotion}] {x.text}" for x in lines))
-    print(f"\n  Fitting: {right} of {len(MOODS)}. Calm: {calm} of {lines_said} lines")
+    print(f"\n  Fitting: {right} of {3 * len(MOODS)}. Calm: {calm} of {lines_said} lines")
 
 
 CHAT = (
