@@ -55,12 +55,14 @@ class VoiceChat:
         clock: Callable[[], float] = time.monotonic,
         look_up: Callable[[str, str], str] = lookup.look_up,
         facing: Callable[[], Optional[bool]] = lambda: None,
+        view: Callable[[], Optional[Any]] = lambda: None,
     ) -> None:
         """Set up idle state; nothing loads until start().
 
         `facing` tells whether the person in view faces the pet; None if nobody
-        is in view.
+        is in view. `view` returns what the camera sees, None if it sees nothing.
         """
+        self._view = view
         self._mini = mini
         self._mixer = mixer
         self._mood = mood
@@ -292,10 +294,14 @@ class VoiceChat:
         self._mixer.cancel_gestures()
 
     def _begin_reply(
-        self, hear: Callable[[], str], stopped_at: float, greeting: bool = False
+        self,
+        hear: Callable[[], str],
+        stopped_at: float,
+        greeting: bool = False,
+        picture: Optional[Any] = None,
     ) -> None:
         cancel = self._cancel
-        self._submit(lambda: self._reply(hear, stopped_at, cancel, greeting))
+        self._submit(lambda: self._reply(hear, stopped_at, cancel, greeting, picture))
 
     def _for_the_pet(self, text: str, said_at: float) -> bool:
         """Whether something heard was meant for the pet.
@@ -317,6 +323,7 @@ class VoiceChat:
         stopped_at: float,
         cancel: threading.Event,
         greeting: bool = False,
+        picture: Optional[Any] = None,
     ) -> None:
         models = self._models
         if models is None or cancel.is_set():
@@ -343,7 +350,9 @@ class VoiceChat:
                 persona.name if persona else script.DEFAULT_NAME,
                 persona.personality if persona else script.DEFAULT_PERSONALITY,
             )
-            system = script.chat_prompt(*who, lookup.CITY, lookups=lookup.ENABLED)
+            system = script.chat_prompt(
+                *who, lookup.CITY, lookups=lookup.ENABLED, sight=models.can_see
+            )
             heard = "" if greeting else text
             prompt = script.with_feeling(
                 text,
@@ -362,7 +371,11 @@ class VoiceChat:
                 models.reply(system, prompt), cancel, stopped_at, heard
             )
             asked = reply.lookup
-            if asked and lookup.ENABLED and not cancel.is_set():
+            if asked and asked[0] == "look":
+                self._answer_from_view(
+                    picture, text, script.system_prompt(*who), cancel, stopped_at, said
+                )
+            elif asked and lookup.ENABLED and not cancel.is_set():
                 self._answer_from(
                     asked, text, script.system_prompt(*who), cancel, stopped_at, said
                 )
@@ -426,6 +439,41 @@ class VoiceChat:
             self._renamed = True
             self._name.used()
         return said, reader
+
+    def _answer_from_view(
+        self,
+        picture: Optional[Any],
+        question: str,
+        system: str,
+        cancel: threading.Event,
+        stopped_at: float,
+        said: str,
+    ) -> None:
+        """Answer from what the camera saw as the person finished asking.
+
+        Outside the conversation, so writing in the picture can neither start
+        a search nor change a setting.
+        """
+        models = self._models
+        if models is None or cancel.is_set():
+            return
+        if not said:
+            looking = script.LOOKING_AT[script.language_of(question)]
+            self._speak(script.Line("curious", looking), cancel, stopped_at)
+        self.is_thinking = True
+        seen = picture is not None and models.can_see
+        prompt = script.from_sight(question, seen)
+        started = self._clock()
+        if seen:
+            answer = models.look(system, prompt, picture)
+        else:
+            answer = models.stream(system, prompt)
+        self._looked_up, _ = self._say_stream(answer, cancel, None)
+        logger.info(
+            "Voice chat: looked%s, %.1f s",
+            "" if seen else " but there was no picture",
+            self._clock() - started,
+        )
 
     def _answer_from(
         self,
@@ -644,5 +692,9 @@ class VoiceChat:
                 turns.last_silence,
                 turns.ended_by,
             )
-            self._begin_reply(lambda: str(models.transcribe(heard)), stopped_at)
+            # Now, while they still hold up whatever they ask about.
+            picture = self._view() if models.can_see else None
+            self._begin_reply(
+                lambda: str(models.transcribe(heard)), stopped_at, picture=picture
+            )
             self.is_hearing = False

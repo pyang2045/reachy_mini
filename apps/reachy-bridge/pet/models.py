@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from . import sight
 from .emotions import DEFAULT_EMOTION, EMOTIONS
 from .script import language_of
 from .turns import SAMPLE_RATE, Audio
@@ -67,6 +68,13 @@ class LocalModels:
         self._turn = load_vad(fetch(TURN_MODEL))
         self._asr = load_stt(fetch(ASR_MODEL))
         self._llm, self._tokenizer = load_llm(str(fetch(LLM_MODEL)))[:2]
+        self._eyes: Optional[sight.Eyes] = None
+        if sight.ENABLED:
+            try:
+                self._eyes = sight.Eyes(fetch(LLM_MODEL), self._llm)
+            except Exception as e:
+                # Another language model may have no eyes. The pet can still chat.
+                logger.warning("The pet cannot see: %s: %s", type(e).__name__, e)
         self._tts = load_tts(fetch(TTS_MODEL))
 
         self._cache: Optional[list[Any]] = None
@@ -137,6 +145,17 @@ class LocalModels:
         )
         for response in self._stream(tokens, max_tokens):
             yield response.text
+
+    @property
+    def can_see(self) -> bool:
+        """Whether it can answer about pictures."""
+        return self._eyes is not None
+
+    def look(self, system: str, prompt: str, picture: sight.Picture) -> Iterator[str]:
+        """Stream the answer to a prompt about a picture, outside the conversation."""
+        if self._eyes is None:
+            raise RuntimeError("the language model cannot see")
+        yield from self._eyes.look(system, prompt, picture, MAX_REPLY_TOKENS)
 
     def forget(self) -> None:
         """Start the next reply as a new conversation."""

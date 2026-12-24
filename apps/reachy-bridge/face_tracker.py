@@ -194,6 +194,7 @@ class FaceTracker:
         self.looking_at_camera = False
         self.gaze_confidence: float = 0.0
         self._last_frame = float("-inf")
+        self._picture: np.ndarray | None = None
 
         # Internal state
         self._aim = Aim()
@@ -241,6 +242,13 @@ class FaceTracker:
         if not self.enabled or time.monotonic() - self._last_frame > _BLIND_AFTER:
             return None
         return self.face_detected
+
+    def view(self) -> np.ndarray | None:
+        """Return what the camera sees now, or None if it gives no picture."""
+        if time.monotonic() - self._last_frame < 0.5:
+            return self._picture
+        # Tracking is paused or off, so nobody else is reading the camera.
+        return self.mini.media.get_frame()
 
     @property
     def paused_for_emotion(self) -> bool:
@@ -366,6 +374,8 @@ class FaceTracker:
                     self.fps = frame_count / elapsed
                     frame_count = 0
                     fps_start = now
+
+                self._picture = frame
 
                 h, w, _ = frame.shape
 

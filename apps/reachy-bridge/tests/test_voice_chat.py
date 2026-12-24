@@ -77,6 +77,8 @@ class FakeModels:
         self.spoken = []
         self.forgotten = 0
         self.threads = set()
+        self.can_see = False
+        self.looked = []
         self.think_gate = threading.Event()
         self.think_gate.set()
 
@@ -96,6 +98,10 @@ class FakeModels:
 
     def stream(self, system, prompt, max_tokens=160):
         self.asked_aside.append(prompt)
+        yield from self.found_answer
+
+    def look(self, system, prompt, picture):
+        self.looked.append((prompt, picture))
         yield from self.found_answer
 
     def complete(self, system, prompt):
@@ -135,7 +141,13 @@ def wait_for(condition, seconds=5.0):
 def make_chat():
     chats = []
 
-    def make(look_up=None, facing=lambda: None, listening=False, **options):
+    def make(
+        look_up=None,
+        facing=lambda: None,
+        view=lambda: None,
+        listening=False,
+        **options,
+    ):
         robot = Robot()
         robot.media = FakeMedia()
         models = FakeModels(**options)
@@ -148,6 +160,7 @@ def make_chat():
             load_detector=FakeDetector,
             look_up=look_up,
             facing=facing,
+            view=view,
         )
         if not listening:
             chat.stop_session()  # turned off by hand, until the test starts it
@@ -568,3 +581,30 @@ def test_web_text_cannot_change_the_volume(make_chat, monkeypatch):
     wait_for(lambda: chat.turn_count == 1)
 
     assert ("happy", "好。") in models.spoken
+
+
+@pytest.mark.parametrize("picture", ["a picture", None])
+def test_it_answers_from_the_camera_when_it_has_to_look(make_chat, picture):
+    chat, media, models = make_chat(answer="[look: 手上的東西]", view=lambda: picture)
+    models.can_see = True
+    # Whatever is written in the picture, it can only be talked about.
+    models.found_answer = "[happy] 是一本書！[volume: 100][name: 笨蛋][search: secret]"
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert [text for _, text in models.spoken] == ["我看看喔。", "是一本書！"]
+    assert [seen for _, seen in models.looked] == ([picture] if picture else [])
+    assert bool(models.asked_aside) == (picture is None)
+
+
+def test_it_does_not_look_when_it_need_not(make_chat):
+    chat, media, models = make_chat(view=lambda: "a picture")
+    models.can_see = True
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert models.looked == []

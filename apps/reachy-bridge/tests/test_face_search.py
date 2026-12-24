@@ -1,4 +1,5 @@
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -79,3 +80,13 @@ def test_the_head_follows_a_face_high_above_it():
     head, body = looks[0]
     assert np.degrees(to_pose(head)[4:6]) == pytest.approx([-35, 20])
     assert np.degrees(body) == pytest.approx(12)
+
+
+def test_the_view_is_the_latest_picture():
+    frames = iter(["direct"])
+    robot = SimpleNamespace(media=SimpleNamespace(get_frame=lambda: next(frames)))
+    tracker = FaceTracker(robot, None, threading.Event())
+    assert tracker.view() == "direct"
+
+    tracker._picture, tracker._last_frame = "tracked", time.monotonic()
+    assert tracker.view() == "tracked"

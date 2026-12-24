@@ -108,6 +108,15 @@ The older `reachy-emotion-hook.sh` already works, with less precise words and wi
 plans. For those, merge `apps/reachy-bridge/hooks/claude-waiting.json` into the `hooks` part of
 `~/.claude/settings.json`, next to what is there. It does nothing while the pet is off.
 
+## Seeing
+
+Asked what it sees or what you are holding, the model starts its reply with `[look: ...]`, and the
+answer comes from the camera's picture at the moment you finished asking (`pet/sight.py`). The
+language model already on disk reads pictures too: mlx-vlm adds that half, about 0.7 GB, and shares
+the rest. Pictures stay in memory and are never saved or sent. Writing in a picture is content: it
+cannot start a search or change a setting. The pet does not say who someone is or judge their
+looks. `REACHY_PET_SIGHT=0` turns this off.
+
 ## Weather and web search
 
 The model starts its reply with `[weather: place]` or `[search: words]` when a question needs

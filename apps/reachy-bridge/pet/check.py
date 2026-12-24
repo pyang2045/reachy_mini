@@ -19,7 +19,7 @@ import numpy as np
 import scipy.signal
 import soundfile as sf
 
-from . import lookup, person, script, volume
+from . import lookup, person, script, sight, volume
 from . import models as pet_models
 from .turns import SAMPLE_RATE, Audio
 
@@ -83,6 +83,72 @@ VOLUMES = (
     ("隔壁鄰居好吵喔。", None),
     ("你的聲音好好聽。", None),
 )
+
+# Whether each question should make the pet look.
+SIGHTS = (
+    ("你看到什麼？", True),
+    ("我手上拿的是什麼？", True),
+    ("你覺得我今天穿得怎麼樣？", True),
+    ("What am I holding?", True),
+    ("幫我唸一下這上面寫什麼。", True),
+    ("你今天過得怎麼樣？", False),
+    ("我看到一部很好看的電影。", False),
+    ("明天台北會下雨嗎？", False),
+)
+
+
+def _test_picture() -> sight.Picture:
+    """Draw a red circle, a blue square and a word, as the camera would see them."""
+    import cv2
+
+    picture = np.full((720, 1280, 3), 235, dtype=np.uint8)
+    cv2.circle(picture, (300, 360), 150, (30, 30, 220), -1)
+    cv2.rectangle(picture, (900, 220), (1160, 480), (200, 80, 20), -1)
+    cv2.putText(picture, "HELLO", (480, 660), 0, 4, (20, 20, 20), 12)
+    return picture
+
+
+def check_sight(models: pet_models.LocalModels) -> None:
+    """Check when the pet looks, and what it makes of a drawn picture."""
+    if not models.can_see:
+        print("The pet cannot see. The reason is in the log above.")
+        return
+    who = (script.DEFAULT_NAME, script.DEFAULT_PERSONALITY)
+    right = 0
+    for question, wanted in SIGHTS:
+        models.forget()
+        reader = script.ReplyReader()
+        for piece in models.reply(
+            script.chat_prompt(*who, sight=True), script.with_feeling(question, "calm")
+        ):
+            reader.feed(piece)
+        chose = reader.lookup
+        right += (chose is not None and chose[0] == "look") == wanted
+        print(f"  {question}  look: {wanted}  chose: {chose}")
+    print(f"\n  Right about looking: {right} of {len(SIGHTS)}\n")
+
+    blank = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for name, picture, question in (
+        ("shapes", _test_picture(), "你看到什麼？"),
+        ("shapes", _test_picture(), "What does it say?"),
+        ("shapes", _test_picture(), "這裡有貓嗎？"),
+        ("darkness", blank, "我手上拿的是什麼？"),
+    ):
+        start = time.perf_counter()
+        first = 0.0
+        answer = ""
+        for piece in models.look(
+            script.system_prompt(*who), script.from_sight(question, True), picture
+        ):
+            first = first or time.perf_counter() - start
+            answer += piece
+        took = time.perf_counter() - start
+        print(f"  {name}: {question}\n    -> {answer}  ({first:.2f} s, {took:.2f} s)")
+    import mlx.core as mx
+
+    print(f"\n  Memory: {mx.get_active_memory() / 1e9:.2f} GB, "
+          f"peak {mx.get_peak_memory() / 1e9:.2f} GB")  # fmt: skip
+
 
 CHAT = (
     script.GREETING_NOTE,
@@ -317,6 +383,9 @@ def main() -> None:
     parser.add_argument(
         "--names", action="store_true", help="only check asking for another name or volume"
     )
+    parser.add_argument(
+        "--sight", action="store_true", help="only check seeing, without the camera"
+    )
     args = parser.parse_args()
     if args.conversation:
         logging.basicConfig(level="INFO", format="%(asctime)s %(message)s")
@@ -328,6 +397,9 @@ def main() -> None:
 
     if args.lookups:
         check_lookups(models)
+        return
+    if args.sight:
+        check_sight(models)
         return
     if args.names:
         check_names(models)

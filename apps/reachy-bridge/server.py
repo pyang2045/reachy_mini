@@ -10,7 +10,7 @@ from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from pathlib import Path
 from queue import Empty, Queue
-from typing import AsyncIterator, Optional
+from typing import Any, AsyncIterator, Optional
 
 import soundfile as sf
 from fastapi import FastAPI
@@ -111,7 +111,7 @@ class BridgeState:
         self.worker_thread.start()
 
         self.voice_chat = VoiceChat(
-            self.mini, self.mixer, self.mood, load_persona, facing=self._facing
+            self.mini, self.mixer, self.mood, load_persona, facing=self._facing, view=self._see
         )
         self.voice_chat.start()
 
@@ -180,6 +180,10 @@ class BridgeState:
         if tracker is None or not tracker.someone_here:
             return None
         return tracker.looking_at_camera
+
+    def _see(self) -> Optional[Any]:
+        """Return the camera's latest picture. It is kept in memory only."""
+        return self.face_tracker.view() if self.face_tracker else None
 
     @property
     def in_conversation(self) -> bool:
