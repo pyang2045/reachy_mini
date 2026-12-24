@@ -36,7 +36,6 @@ from reachy_mini.daemon.app.routers import (
     audio_config,
     camera,
     daemon,
-    first_wake_up,
     hf_auth,
     kinematics,
     logs,
@@ -401,7 +400,6 @@ def create_app(args: Args, health_check_event: asyncio.Event | None = None) -> F
     router.include_router(kinematics.router)
     router.include_router(media.router)
     router.include_router(motors.router)
-    router.include_router(first_wake_up.router)
     router.include_router(move.router)
     router.include_router(nfc.router)
     router.include_router(state.router)
