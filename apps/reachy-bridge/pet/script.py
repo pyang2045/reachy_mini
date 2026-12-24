@@ -91,6 +91,21 @@ _FAILED = """（對方問：{question}
 
 GREETING_NOTE = "（對方剛走過來看著你。簡短打個招呼。）"
 
+TAIWANESE_LINES = {
+    "loading": {
+        "chinese": "好喔，等我一下，我準備說台語。",
+        "english": "Okay, give me a moment to get my Taiwanese ready.",
+    },
+    "missing": {
+        "chinese": "我還沒有裝台語的聲音，現在還不會說。",
+        "english": "My Taiwanese voice isn't installed yet.",
+    },
+    "failed": {
+        "chinese": "我的台語聲音出了一點問題，先說國語好嗎？",
+        "english": "Something went wrong with my Taiwanese voice.",
+    },
+}
+
 FEELING_PROMPT = (
     "你現在覺得{feeling}。對方就在旁邊忙自己的事。"
     "自言自語地說一句話，表達你現在的感覺，不超過25個字。"
@@ -148,6 +163,7 @@ def with_feeling(
     nameless: bool = False,
     volume: Optional[int] = None,
     done: str = "",
+    taiwanese: bool = False,
 ) -> str:
     """Attach the pet's feeling, the time, and the language to answer in.
 
@@ -157,6 +173,7 @@ def with_feeling(
     reply without the name, which small models otherwise repeat every time.
     `volume` is how loud the pet is, for when they ask about it.
     `done` is what the pet has just done because they asked for it.
+    `taiwanese` means that the reply will be spoken in Taiwanese.
     """
     now = datetime.now()
     clock = f"{now:%Y-%m-%d} 星期{'一二三四五六日'[now.weekday()]} {now:%H:%M}"
@@ -179,6 +196,11 @@ def with_feeling(
         earlier += "這次直接說話，不要稱呼對方。"
     if done:
         earlier += f"對方剛剛要你做的事已經完成：{done}簡短答應一聲就好，不用寫標記。"
+    if taiwanese:
+        earlier += (
+            "你會說台語：你用中文寫的話，會自動翻成台語唸出來。"
+            "所以照常寫中文口語，不要自己寫台語字或拼音，也不要說你不會台語。"
+        )
     # Said only when it is worth hearing: told that it is calm, a small model
     # tags whatever it says as calm.
     mood = "" if feeling == "calm" else f"你自己{FEELINGS[feeling][0]}。"

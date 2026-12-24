@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from . import sight
+from . import sight, taiwanese
 from .emotions import DEFAULT_EMOTION, EMOTIONS
 from .script import language_of
 from .turns import SAMPLE_RATE, Audio
@@ -76,6 +76,7 @@ class LocalModels:
                 # Another language model may have no eyes. The pet can still chat.
                 logger.warning("The pet cannot see: %s: %s", type(e).__name__, e)
         self._tts = load_tts(fetch(TTS_MODEL))
+        self._taiwanese: Optional[taiwanese.Taiwanese] = None  # loads when asked for
 
         self._cache: Optional[list[Any]] = None
         self._cached_tokens = 0
@@ -203,3 +204,29 @@ class LocalModels:
             chunk = np.asarray(result.audio, dtype=np.float32).reshape(-1)
             if chunk.size:
                 yield chunk
+
+    @property
+    def taiwanese_ready(self) -> bool:
+        """Whether the Taiwanese voice is loaded."""
+        return self._taiwanese is not None
+
+    def learn_taiwanese(self) -> None:
+        """Load the Taiwanese voice, unless it is loaded already."""
+        if self._taiwanese is None:
+            self._taiwanese = taiwanese.Taiwanese()
+
+    def speak_taiwanese(self, text: str, emotion: str) -> Iterator[Audio]:
+        """Say a Mandarin line in Taiwanese, as 24 kHz mono audio.
+
+        Falls back to saying it as written if it cannot be translated. An empty
+        piece comes between the slow steps, so that the caller can stop there.
+        """
+        self.learn_taiwanese()
+        assert self._taiwanese is not None
+        line = self._taiwanese.translate(text)
+        yield np.zeros(0, dtype=np.float32)
+        if not line:
+            logger.warning("Pet: a line could not be put into Taiwanese")
+            yield from self.speak(text, emotion)
+            return
+        yield self._taiwanese.read(line)

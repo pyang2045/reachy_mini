@@ -17,7 +17,7 @@ from typing import Any, Optional
 import numpy as np
 
 from buddy.state import Persona
-from pet import lookup, person, script, sight, volume
+from pet import lookup, person, script, sight, taiwanese, volume
 from pet.models import VOICE_RATE, LocalModels
 from pet.mood import Mood
 from pet.motion import MotionMixer
@@ -96,6 +96,8 @@ class VoiceChat:
         self._jobs = 0
         self._jobs_lock = threading.Lock()
         self._last_chat: Optional[float] = None
+        self._taiwanese = False  # whether to speak Taiwanese, until told otherwise
+        self._taiwanese_once = False  # or only in the answer being given
         # Speech whose answer has not started: if the person was only pausing,
         # it is joined to what they say next.
         self._unanswered: Optional[Any] = None
@@ -368,6 +370,10 @@ class VoiceChat:
                     done = f"音量調到 {volume.current()}%。"
                 elif result:
                     refused = script.VOLUME_LINES[result][script.language_of(heard)]
+            elif ask := taiwanese.request(heard):
+                done, refused = self._change_language(ask, heard, cancel, stopped_at)
+            if cancel.is_set():
+                return
             if refused:
                 self._speak(script.Line("calm", refused), cancel, stopped_at)
                 self.turn_count += 1
@@ -382,6 +388,7 @@ class VoiceChat:
                 nameless=not self._name.due and not person.about_the_name(heard),
                 volume=volume.current() if volume.about(heard) and not done else None,
                 done=done,
+                taiwanese=self._taiwanese or self._taiwanese_once,
             )
             self._looked_up = self._reminded = ""
             self._last_chat = now
@@ -413,6 +420,39 @@ class VoiceChat:
             logger.exception("Voice chat: reply failed")
         finally:
             self.is_thinking = False
+            self._taiwanese_once = False
+
+    def _change_language(
+        self, ask: str, heard: str, cancel: threading.Event, stopped_at: float
+    ) -> tuple[str, str]:
+        """Start or stop speaking Taiwanese, as asked.
+
+        Returns what was done, for the language model to acknowledge, or what
+        to say if it cannot be done.
+        """
+        models = self._models
+        if ask == "off":
+            was, self._taiwanese = self._taiwanese, False
+            return ("改回說國語。" if was else ""), ""
+        lines = {
+            k: v[script.language_of(heard)] for k, v in script.TAIWANESE_LINES.items()
+        }
+        if models is None or not taiwanese.installed():
+            return "", lines["missing"]
+        if not models.taiwanese_ready:
+            self._speak(script.Line("happy", lines["loading"]), cancel, stopped_at)
+            self.is_thinking = True
+            try:
+                models.learn_taiwanese()
+            except Exception:
+                logger.exception("Voice chat: the Taiwanese voice did not load")
+                self._taiwanese = False
+                return "", lines["failed"]
+        if ask == "once":
+            self._taiwanese_once = True
+            return "", ""
+        self._taiwanese = True
+        return "開始說台語。", ""
 
     def _say_stream(
         self,
@@ -560,12 +600,18 @@ class VoiceChat:
         if models is None or speaker is None or cancel.is_set():
             return
         self._open_audio()
-        speech = models.speak(line.text, line.emotion)
+        in_taiwanese = self._taiwanese or self._taiwanese_once
+        if in_taiwanese and script.language_of(line.text) == "chinese":
+            speech = models.speak_taiwanese(line.text, line.emotion)
+        else:
+            speech = models.speak(line.text, line.emotion)
         started = False
         try:
             for chunk in speech:
                 if cancel.is_set():
                     return
+                if not chunk.size:
+                    continue
                 if not started:
                     started = True
                     self.is_thinking = False

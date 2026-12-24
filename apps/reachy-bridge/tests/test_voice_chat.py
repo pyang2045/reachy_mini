@@ -76,6 +76,9 @@ class FakeModels:
         self.found_answer = "[happy] 明天會下雨喔。[search: secret]"
         self.spoken = []
         self.forgotten = 0
+        self.taiwanese_ready = False
+        self.taiwanese_spoken = []
+        self.lessons = 0
         self.threads = set()
         self.can_see = False
         self.looked = []
@@ -110,6 +113,15 @@ class FakeModels:
 
     def forget(self):
         self.forgotten += 1
+
+    def learn_taiwanese(self):
+        self.lessons += 1
+        self.taiwanese_ready = True
+
+    def speak_taiwanese(self, text, emotion):
+        yield np.zeros(0, dtype=np.float32)
+        self.taiwanese_spoken.append(text)
+        yield np.zeros(2400, dtype=np.float32)
 
     def speak(self, text, emotion):
         self.threads.add(threading.get_ident())
@@ -637,3 +649,60 @@ def test_a_plain_question_about_the_view_goes_straight_to_the_picture(make_chat)
 
     assert models.asked == []
     assert [text for _, text in models.spoken] == ["我看看喔。", "看到你！"]
+
+
+@pytest.fixture
+def in_taiwanese(monkeypatch):
+    monkeypatch.setattr("voice_chat.taiwanese.installed", lambda: True)
+
+
+def ask(chat, media, models, words):
+    models.transcribe = lambda audio: words
+    turns = chat.turn_count
+    media.hear(0.5, 1.0)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count > turns and not chat.busy)
+
+
+def test_it_speaks_taiwanese_until_told_to_stop(make_chat, in_taiwanese):
+    chat, media, models = make_chat(answer="[happy] 好呀！[happy] Sure!")
+    start_quietly(chat)
+    ask(chat, media, models, "跟我說台語")
+    # It says that it needs a moment first, in the voice it already has.
+    assert models.spoken[0][1].startswith("好喔，等我一下")
+    assert models.spoken[-1] == ("happy", "Sure!")
+    assert models.taiwanese_spoken == ["好呀！"]
+
+    ask(chat, media, models, "今天好嗎")
+    assert models.taiwanese_spoken == ["好呀！"] * 2
+    assert models.lessons == 1
+
+    ask(chat, media, models, "換回國語")
+    assert models.taiwanese_spoken == ["好呀！"] * 2
+
+
+def test_one_taiwanese_answer_does_not_change_the_language(make_chat, in_taiwanese):
+    chat, media, models = make_chat(answer="[happy] 早安！")
+    start_quietly(chat)
+    ask(chat, media, models, "用台語跟我說早安")
+    ask(chat, media, models, "今天好嗎")
+    assert models.taiwanese_spoken == ["早安！"]
+
+
+def test_without_the_taiwanese_voice_it_says_so(make_chat, monkeypatch):
+    monkeypatch.setattr("voice_chat.taiwanese.installed", lambda: False)
+    chat, media, models = make_chat()
+    start_quietly(chat)
+    ask(chat, media, models, "跟我說台語")
+    assert [t for _, t in models.spoken] == ["我還沒有裝台語的聲音，現在還不會說。"]
+    assert models.asked == []
+
+
+def test_a_taiwanese_voice_that_will_not_load_leaves_mandarin(make_chat, in_taiwanese):
+    chat, media, models = make_chat()
+    models.learn_taiwanese = lambda: 1 / 0
+    start_quietly(chat)
+    ask(chat, media, models, "跟我說台語")
+    assert "出了一點問題" in models.spoken[-1][1]
+    ask(chat, media, models, "你好")
+    assert models.taiwanese_spoken == []
