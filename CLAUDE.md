@@ -4,16 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Reachy Mini is an open-source Python SDK and daemon for controlling the Reachy Mini expressive robot (6-DOF head via Stewart platform, body rotation, 2 antenna motors). Hardware variants: **Lite** (USB to laptop) and **Wireless** (onboard CM4, WiFi). Read `agents.md` for full app development guidance and AI agent instructions.
+Reachy Mini is an open-source Python SDK and daemon for controlling the Reachy Mini expressive robot (6-DOF head via Stewart platform, body rotation, 2 antenna motors). Hardware variants: **Lite** (USB to laptop) and **Wireless** (onboard CM4, WiFi). Read `AGENTS.md` for full app development guidance and AI agent instructions.
 
 ## Build & Install
 
 ```bash
 # Install in development mode (use venv or uv)
-pip install -e ".[dev]"
+pip install -e . --group dev
 
 # Install with optional extras
-pip install -e ".[dev,mujoco,placo_kinematics]"
+pip install -e ".[mujoco,placo_kinematics]" --group dev
 ```
 
 ## Linting & Type Checking
