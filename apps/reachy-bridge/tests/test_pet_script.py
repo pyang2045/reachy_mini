@@ -1,5 +1,6 @@
 import pytest
 
+from pet import script
 from pet.emotions import EMOTIONS
 from pet.script import Line, ReplyReader, language_of, system_prompt, with_feeling
 
@@ -92,3 +93,23 @@ def test_a_lookup_request_is_never_spoken(reply, spoken, lookup):
 
     assert [line.text for line in lines] == spoken
     assert reader.lookup == lookup
+
+
+@pytest.mark.parametrize(
+    ("setting", "names"),
+    [
+        ("主人/Master", ("主人", "Master")),
+        ("Boss", ("Boss", "Boss")),
+        ("", ("", "")),
+        ("[happy]老闆\n/", ("happy老闆", "happy老闆")),
+    ],
+)
+def test_what_the_pet_calls_its_person_can_be_set(setting, names):
+    assert script._names_for_person(setting) == names
+
+
+def test_the_pet_is_told_what_to_call_its_person(monkeypatch):
+    assert "主人" in script.system_prompt("Pip", "dry").splitlines()[-1]
+    assert "Master" in script.chat_prompt("Pip", "dry")
+    monkeypatch.setattr(script, "CALLS_ME", "")
+    assert "Master" not in script.chat_prompt("Pip", "dry")

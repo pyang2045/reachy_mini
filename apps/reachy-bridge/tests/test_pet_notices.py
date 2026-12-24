@@ -110,7 +110,7 @@ def test_in_a_chat_it_waits_for_a_pause(desk):
     desk.run(1)
     assert desk.said == []
     desk.run(CHAT_GAP + 1)
-    assert len(desk.said) == 1 and desk.said[0].startswith("對了，")
+    assert len(desk.said) == 1 and desk.said[0].startswith("對了主人，")
 
 
 def test_talked_over_it_tries_once_more(desk):
@@ -162,7 +162,7 @@ def test_several_at_once_are_told_together(desk):
 def test_odd_folder_names_are_not_read_aloud(desk, cwd):
     desk.waits(cwd=cwd)
     desk.run(3)
-    assert desk.said == ["Claude Code 在等你同意一件事，去看一下喔！"]
+    assert desk.said == ["主人，Claude Code 在等你同意一件事，去看一下喔！"]
 
 
 @pytest.mark.parametrize("older_first", [True, False])

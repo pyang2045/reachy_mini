@@ -1,5 +1,6 @@
 """What the pet is told about itself, and how its replies are read."""
 
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,6 +12,19 @@ from .mood import FEELINGS
 DEFAULT_NAME = "Reachy"
 DEFAULT_PERSONALITY = "好奇、溫暖、有點調皮"
 
+
+def _names_for_person(setting: str) -> tuple[str, str]:
+    """Read "中文/English"; one name alone serves both, and nothing means none."""
+    chinese, _, english = setting.partition("/")
+    names = [re.sub(r"[^\w .'-]", "", n).strip()[:20] for n in (chinese, english)]
+    return names[0] or names[1], names[1] or names[0]
+
+
+# What the pet calls its person, in Chinese and in English.
+CALLS_ME, CALLS_ME_ENGLISH = _names_for_person(
+    os.environ.get("REACHY_PET_CALLS_ME", "主人/Master")
+)
+
 _SYSTEM = """你是「{name}」，一隻住在書桌上的小機器人寵物。個性：{personality}。
 你有會動的頭和兩根天線，會用動作表達心情。你正在用語音和主人聊天。
 
@@ -21,6 +35,9 @@ _SYSTEM = """你是「{name}」，一隻住在書桌上的小機器人寵物。�
 - 只說會唸出來的話。不要用表情符號、清單、括號動作或 Markdown。
 - （）裡的內容是只給你看的狀況說明，不要唸出來，也不要提到它。
 - 你是適合所有年齡的友善寵物，保持純真、正向。不知道的事就老實說。"""
+
+_ADDRESS = """
+- 說中文時叫對方「{chinese}」，說英文時叫對方 "{english}"。打招呼、關心或提醒時自然地叫，不要每一句都叫。"""
 
 _LOOKUP_RULES = """
 
@@ -55,7 +72,10 @@ FEELING_PROMPT = (
 def system_prompt(name: str, personality: str) -> str:
     """Build the instructions for a conversation."""
     tags = " ".join(f"[{e}]" for e in EMOTIONS)
-    return _SYSTEM.format(name=name, personality=personality, tags=tags)
+    system = _SYSTEM.format(name=name, personality=personality, tags=tags)
+    if CALLS_ME:
+        system += _ADDRESS.format(chinese=CALLS_ME, english=CALLS_ME_ENGLISH)
+    return system
 
 
 def chat_prompt(name: str, personality: str, city: str = "") -> str:

@@ -14,6 +14,8 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from .script import CALLS_ME
+
 logger = logging.getLogger(__name__)
 
 SETTLE = 1.0  # two hooks may report the same thing
@@ -169,7 +171,7 @@ class Notices:
                 self._told[session] = (notice.kind, now)
         if not ready:
             return
-        words, plain = _words(list(ready.values()), "對了，" if chatting else "")
+        words, plain = _words(list(ready.values()), chatting)
         logger.info(
             "Claude Code is waiting: %s", ", ".join(n.kind for n in ready.values())
         )
@@ -189,8 +191,11 @@ class Notices:
                     self._waiting.setdefault(session, notice)
 
 
-def _words(notices: list[_Notice], opening: str) -> tuple[str, str]:
+def _words(notices: list[_Notice], chatting: bool) -> tuple[str, str]:
     """Word it, with and without the project's name."""
+    opening = ("對了" if chatting else "") + CALLS_ME
+    if opening:
+        opening += "，"
     if len(notices) > 1:
         words = opening + _SEVERAL.format(count=len(notices))
         return words, words
