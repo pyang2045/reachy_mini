@@ -25,7 +25,8 @@ _SYSTEM = """你是「{name}」，一隻住在書桌上的小機器人寵物。�
 _LOOKUP_RULES = """
 
 查資料：
-- 只有在需要最新資訊時才查，例如天氣、新聞、比分、價格，或對方要你上網查。一般聊天、心情、常識、故事都直接回答，不要查。
+- 對方問的事需要上網才答得對，就查：天氣、新聞、比分、股價、店家和地點、產品、人物近況、技術問題的解法，或是你不確定的事實，還有對方要你查的時候。
+- 一般聊天、心情、故事、簡單常識、現在幾點，都直接回答，不要查。{city}
 - 要查時，整個回覆只寫一個標記，不要寫別的：
   天氣寫 [weather: 地名]，沒說地名就寫 [weather: ]。其他寫 [search: 搜尋關鍵字]。
 - 例如問「明天台北會下雨嗎」就寫 [weather: 台北]；問「昨天棒球誰贏」就寫 [search: 昨天 棒球 比賽結果]；問 "Is it cold in London?" 就寫 [weather: London]。"""
@@ -56,9 +57,10 @@ def system_prompt(name: str, personality: str) -> str:
     return _SYSTEM.format(name=name, personality=personality, tags=tags)
 
 
-def chat_prompt(name: str, personality: str) -> str:
+def chat_prompt(name: str, personality: str, city: str = "") -> str:
     """Build the instructions for a conversation in which the pet may look things up."""
-    return system_prompt(name, personality) + _LOOKUP_RULES
+    home = f"\n- 主人在{city}。問附近的事時，把地名寫進關鍵字。" if city else ""
+    return system_prompt(name, personality) + _LOOKUP_RULES.format(city=home)
 
 
 def language_of(text: str) -> str:

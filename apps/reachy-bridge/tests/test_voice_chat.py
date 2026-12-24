@@ -9,7 +9,7 @@ import pytest
 
 from pet.mood import Mood
 from pet.turns import FRAME, FRAME_SECONDS
-from voice_chat import AUDIO_LINGER, VoiceChat, VoiceUnavailable
+from voice_chat import AUDIO_LINGER, REST_AFTER, VoiceChat, VoiceUnavailable
 
 
 class FakeMedia:
@@ -134,7 +134,7 @@ def wait_for(condition, seconds=5.0):
 def make_chat():
     chats = []
 
-    def make(look_up=None, **options):
+    def make(look_up=None, facing=lambda: None, listening=False, **options):
         robot = Robot()
         robot.media = FakeMedia()
         models = FakeModels(**options)
@@ -146,7 +146,10 @@ def make_chat():
             load_models=lambda: models,
             load_detector=FakeDetector,
             look_up=look_up,
+            facing=facing,
         )
+        if not listening:
+            chat.stop_session()  # turned off by hand, until the test starts it
         chat.start()
         wait_for(lambda: chat.ready)
         chats.append(chat)
@@ -225,7 +228,7 @@ def test_words_said_before_a_pause_are_not_lost(make_chat):
     assert models.heard[-1] > 2.0
 
 
-def test_looking_away_lets_the_pet_finish(make_chat):
+def test_pausing_lets_the_pet_finish(make_chat):
     chat, media, models = make_chat(line_seconds=0.4)
     start_quietly(chat)
     media.hear(1.0, 0.9)
@@ -307,31 +310,61 @@ def test_a_chat_counts_as_going_on_through_short_silences():
     assert not chat.in_conversation
 
 
-@pytest.mark.parametrize("still_looking", [True, False])
-def test_someone_who_was_there_before_the_voice_loaded_is_heard(still_looking):
-    loaded = threading.Event()
-    models = FakeModels()
+def test_it_listens_by_itself_once_ready(make_chat):
+    chat, media, models = make_chat(listening=True)
 
-    def load():
-        loaded.wait(5)
-        return models
+    wait_for(lambda: chat.turn_count == 1)  # the greeting
+    assert chat.session_active
 
-    robot = Robot()
-    robot.media = FakeMedia()
-    chat = VoiceChat(robot, FakeMixer(), Mood(), lambda: None, load, FakeDetector)
-    chat.start()
-    chat.start_session()  # reported once, while the models are still loading
-    if not still_looking:
-        chat.pause_session()
-    loaded.set()
-    wait_for(lambda: chat._listener is not None)
 
-    if still_looking:
-        wait_for(lambda: models.spoken)  # the greeting
-    else:
-        time.sleep(0.1)
-        assert not chat.session_active
-    chat.shutdown()
+def test_turned_off_by_hand_it_stays_off(make_chat):
+    chat, media, models = make_chat()
+    chat.notice(True)
+    assert not chat.session_active
+
+    chat.start_session()
+    assert chat.session_active
+
+
+def test_it_rests_when_nobody_is_around_and_wakes_when_someone_is(make_chat):
+    chat, media, models = make_chat()
+    start_quietly(chat)
+    now = time.monotonic()
+    chat._clock = lambda: now + REST_AFTER + 5
+    chat.notice(None)  # a camera that is off proves nothing
+    assert chat.session_active
+
+    chat._last_here = now
+    chat.notice(False)
+    assert not chat.session_active
+    chat.notice(True)
+    assert chat.session_active
+
+
+@pytest.mark.parametrize(
+    "facing, quiet_for, words, answered",
+    [
+        (False, 300, "我等一下打給你", False),  # to someone else, such as a call
+        (False, 300, "Reachy，你在嗎", True),
+        (False, 10, "然後呢", True),
+        (True, 300, "你好", True),
+        (None, 300, "你好", True),  # out of the camera's view
+    ],
+)
+def test_it_only_answers_what_is_meant_for_it(
+    make_chat, facing, quiet_for, words, answered
+):
+    chat, media, models = make_chat(facing=lambda: facing)
+    heard = []
+    models.transcribe = lambda audio: heard.append(words) or words
+    start_quietly(chat)
+    chat._last_chat = before = time.monotonic() - quiet_for
+    media.hear(0.5, 1.0)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: heard and not chat.busy)
+
+    assert bool(models.asked) == answered
+    assert (chat._last_chat == before) != answered
 
 
 def test_a_lookup_is_answered_outside_the_conversation(make_chat):

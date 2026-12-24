@@ -6,9 +6,12 @@ describes the hooks, the reaction gates and the `/buddy` commands.
 
 ## What it does
 
-- **Chat.** Look at the robot and talk, in Chinese, English or a mix. It answers in a
-  sentence or two. You can interrupt it. When you look away it finishes its sentence and
-  stops listening.
+- **Chat.** Talk to it in Chinese, English or a mix. It answers in a sentence or two. You can
+  interrupt it. It listens as soon as it is ready, without being told to. If it sees you facing
+  away, and you have not chatted for a minute, it takes your words as meant for someone else
+  unless you say its name. After 10 minutes with nobody seen or heard it stops listening, until
+  it sees someone. `POST /voice-chat/stop` turns the microphone off until `/voice-chat/start`
+  or a restart.
 - **Emotion.** Each sentence carries one of twelve emotions, which sets both the tone of
   voice and a gesture that starts as that sentence is heard.
 - **Idle life.** Left alone it breathes, glances about and slowly changes mood: bored after
@@ -115,6 +118,6 @@ current information, so ordinary replies are not slowed down. The pet says "æˆ‘æ
 ## Known limits
 
 - The voices are mainland Mandarin. The wording is asked to be Taiwanese.
-- A person must be looking at the robot to start a chat; there is no wake word.
+- If nobody is in view, it answers any speech it hears, such as a TV.
 - Interrupting relies on the robot's echo cancellation. If it interrupts itself, raise
   `barge_in` or `barge_in_threshold` in `TurnTuning`.

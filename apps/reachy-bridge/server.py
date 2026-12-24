@@ -100,16 +100,12 @@ class BridgeState:
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
 
-        self.voice_chat = VoiceChat(self.mini, self.mixer, self.mood, load_persona)
+        self.voice_chat = VoiceChat(
+            self.mini, self.mixer, self.mood, load_persona, facing=self._facing
+        )
         self.voice_chat.start()
 
-        self.face_tracker = FaceTracker(
-            self.mini,
-            self.mixer,
-            self.emotion_playing,
-            on_gaze_lock=self.voice_chat.start_session,
-            on_gaze_unlock=self.voice_chat.pause_session,
-        )
+        self.face_tracker = FaceTracker(self.mini, self.mixer, self.emotion_playing)
         self.face_tracker.start()
 
         init_buddy(
@@ -162,6 +158,13 @@ class BridgeState:
             return True
         return self.voice_chat is not None and self.voice_chat.busy
 
+    def _facing(self) -> Optional[bool]:
+        """Whether the person in view faces the robot; None if nobody is in view."""
+        tracker = self.face_tracker
+        if tracker is None or not tracker.someone_here:
+            return None
+        return tracker.looking_at_camera
+
     @property
     def in_conversation(self) -> bool:
         """Whether someone is chatting with the pet."""
@@ -200,6 +203,10 @@ class BridgeState:
             try:
                 if self.face_tracker and self.face_tracker.face_detected:
                     self.mood.note_presence()
+                if self.voice_chat:
+                    self.voice_chat.notice(
+                        self.face_tracker.someone_here if self.face_tracker else None
+                    )
                 if self.voice_chat and self.voice_chat.is_speaking:
                     self.idle_life.note_spoke()
                 self.idle_life.tick()

@@ -28,7 +28,8 @@ logger = logging.getLogger(__name__)
 
 GREET_AFTER = 5 * 60.0  # greet again only after this long without a chat
 FORGET_AFTER = 15 * 60.0  # start a new conversation after this long
-CHAT_LULL = 60.0  # a chat this quiet no longer holds back other reactions
+CHAT_LULL = 60.0  # after this much quiet, a chat no longer counts as going on
+REST_AFTER = 10 * 60.0  # stop listening once nobody was seen or heard this long
 LOOKUP_PATIENCE = 10.0  # then say that nothing was found
 AUDIO_LINGER = 5.0  # keep the audio device open this long after the last use
 TURN_CHECK_TIMEOUT = 0.3
@@ -52,8 +53,13 @@ class VoiceChat:
         load_detector: Callable[[], Any] = SpeechDetector,
         clock: Callable[[], float] = time.monotonic,
         look_up: Callable[[str, str], str] = lookup.look_up,
+        facing: Callable[[], Optional[bool]] = lambda: None,
     ) -> None:
-        """Set up idle state; nothing loads until start()."""
+        """Set up idle state; nothing loads until start().
+
+        `facing` tells whether the person in view faces the pet; None if nobody
+        is in view.
+        """
         self._mini = mini
         self._mixer = mixer
         self._mood = mood
@@ -62,6 +68,7 @@ class VoiceChat:
         self._load_detector = load_detector
         self._clock = clock
         self._look_up = look_up
+        self._facing = facing
         self._lookups = ThreadPoolExecutor(2, thread_name_prefix="pet-lookup")
         self._looked_up = ""  # the last answer the conversation has not seen
 
@@ -71,8 +78,9 @@ class VoiceChat:
         self._listener: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._listening = threading.Event()
-        self._waiting = False  # someone is looking, but the models still load
-        self._leaving = False  # nobody is looking, but the pet is mid-reply
+        self._off = False  # turned off by hand, so only a hand turns it on
+        self._leaving = False  # to stop listening, but the pet is mid-reply
+        self._last_here = 0.0  # when someone was last seen, or listening began
         self._audio_lock = threading.Lock()
         self._audio_open = False
         self._audio_used = 0.0
@@ -112,8 +120,8 @@ class VoiceChat:
         )
         self._listener.start()
         logger.info("Voice chat ready")
-        if self._waiting:
-            self.start_session()
+        if not self._off:
+            self._open()
 
     def shutdown(self) -> None:
         """Stop everything for good."""
@@ -124,34 +132,49 @@ class VoiceChat:
         self._worker.shutdown(wait=False, cancel_futures=True)
         self._lookups.shutdown(wait=False, cancel_futures=True)
 
-    # -- Session control (gaze and REST) ------------------------------------
+    # -- Session control -----------------------------------------------------
 
     def start_session(self) -> None:
-        """Start listening (called on gaze lock)."""
+        """Start listening, or do so as soon as the models are loaded."""
+        self._off = False
         self._leaving = False
-        # Remembered, because the gaze lock is reported only once.
-        self._waiting = True
-        if self._models is None:
-            return
-        self._waiting = False
-        if self._listening.is_set():
+        self._open()
+
+    def notice(self, someone: Optional[bool]) -> None:
+        """Take in whether the camera sees someone; None if it cannot tell.
+
+        Listening rests when nobody has been around for long, and starts again
+        when someone is back. Called about once a second.
+        """
+        now = self._clock()
+        if someone is not False:
+            self._last_here = now
+        if someone and not self._off:
+            self._open()
+        elif self._listening.is_set() and not self.busy:
+            if now - max(self._last_here, self._last_chat or 0.0) > REST_AFTER:
+                logger.info("Voice chat: nobody here, resting")
+                self._listening.clear()
+
+    def _open(self) -> None:
+        if self._listening.is_set() or self._models is None:
             return
         logger.info("Voice chat: listening")
-        now = self._clock()
+        now = self._last_here = self._clock()
         rested = self._last_chat is None or now - self._last_chat > GREET_AFTER
         self._listening.set()
         if rested and not self.busy:
-            self._begin_reply(lambda: script.GREETING_NOTE, now)
+            self._begin_reply(lambda: script.GREETING_NOTE, now, greeting=True)
 
     def pause_session(self) -> None:
-        """Stop listening once the pet finishes its sentence (gaze unlock)."""
-        self._waiting = False
+        """Stop listening once the pet finishes its sentence."""
+        self._off = True
         if self._listening.is_set():
             self._leaving = True
 
     def stop_session(self) -> None:
-        """Stop listening and talking right away."""
-        self._waiting = False
+        """Stop listening and talking right away, until started again."""
+        self._off = True
         self._listening.clear()
         self._leaving = False
         self.interrupt()
@@ -252,12 +275,32 @@ class VoiceChat:
             self._speaker.silence()
         self._mixer.cancel_gestures()
 
-    def _begin_reply(self, hear: Callable[[], str], stopped_at: float) -> None:
+    def _begin_reply(
+        self, hear: Callable[[], str], stopped_at: float, greeting: bool = False
+    ) -> None:
         cancel = self._cancel
-        self._submit(lambda: self._reply(hear, stopped_at, cancel))
+        self._submit(lambda: self._reply(hear, stopped_at, cancel, greeting))
+
+    def _for_the_pet(self, text: str, said_at: float) -> bool:
+        """Whether something heard was meant for the pet.
+
+        Only someone in view who faces away is assumed to talk to others, and
+        then not in the middle of a chat, nor when they say the pet's name.
+        """
+        if self._last_chat is not None and said_at - self._last_chat < CHAT_LULL:
+            return True
+        if self._facing() is not False:
+            return True
+        persona = self._persona()
+        names = {script.DEFAULT_NAME, persona.name if persona else ""} - {""}
+        return any(name.casefold() in text.casefold() for name in names)
 
     def _reply(
-        self, hear: Callable[[], str], stopped_at: float, cancel: threading.Event
+        self,
+        hear: Callable[[], str],
+        stopped_at: float,
+        cancel: threading.Event,
+        greeting: bool = False,
     ) -> None:
         models = self._models
         if models is None or cancel.is_set():
@@ -270,6 +313,10 @@ class VoiceChat:
             if not script.has_words(text):
                 self._unanswered = None
                 return
+            if not greeting and not self._for_the_pet(text, stopped_at):
+                logger.info("Voice chat: not talking to me")
+                self._unanswered = None
+                return
             now = self._clock()
             if self._last_chat is not None and now - self._last_chat > FORGET_AFTER:
                 models.forget()
@@ -279,8 +326,10 @@ class VoiceChat:
                 persona.name if persona else script.DEFAULT_NAME,
                 persona.personality if persona else script.DEFAULT_PERSONALITY,
             )
-            system = (script.chat_prompt if lookup.ENABLED else script.system_prompt)(
-                *who
+            system = (
+                script.chat_prompt(*who, lookup.CITY)
+                if lookup.ENABLED
+                else script.system_prompt(*who)
             )
             prompt = script.with_feeling(text, self._mood.feeling(), self._looked_up)
             self._looked_up = ""
@@ -295,11 +344,11 @@ class VoiceChat:
                     asked, text, script.system_prompt(*who), cancel, stopped_at, said
                 )
             self.turn_count += 1
+            self._last_chat = self._clock()
         except Exception:
             logger.exception("Voice chat: reply failed")
         finally:
             self.is_thinking = False
-            self._last_chat = self._clock()
 
     def _say_stream(
         self, stream: Any, cancel: threading.Event, stopped_at: Optional[float]

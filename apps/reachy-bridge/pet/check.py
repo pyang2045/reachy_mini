@@ -46,6 +46,10 @@ LOOKUPS = (
     ("講一個故事給我聽。", None),
     ("昨天的棒球比賽誰贏了？", "search"),
     ("What is the latest iPhone?", "search"),
+    ("台積電現在股價多少？", "search"),
+    ("台北車站附近有什麼好吃的拉麵？", "search"),
+    ("Python 出現 ModuleNotFoundError 要怎麼解決？", "search"),
+    ("你喜歡吃什麼？", None),
     ("我有點難過。", None),
 )
 
