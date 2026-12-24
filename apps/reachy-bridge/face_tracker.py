@@ -10,7 +10,6 @@ from pathlib import Path
 
 import mediapipe as mp
 import numpy as np
-
 from reachy_mini import ReachyMini
 
 logger = logging.getLogger(__name__)
@@ -89,6 +88,7 @@ class FaceTracker:
         on_gaze_lock: Callable[[], None] | None = None,
         on_gaze_unlock: Callable[[], None] | None = None,
     ) -> None:
+        """Set up idle state; nothing connects until started."""
         self.mini = mini
         self.emotion_playing = emotion_playing
         self.smoothing_alpha = smoothing_alpha
@@ -118,6 +118,7 @@ class FaceTracker:
         self._gaze_last_change = 0.0  # when _raw_gaze last changed
 
     def start(self) -> None:
+        """Load the face model and start the tracking thread."""
         _ensure_model()
         self._stop.clear()
         self._thread = threading.Thread(target=self._tracking_loop, daemon=True)
@@ -125,16 +126,19 @@ class FaceTracker:
         logger.info("FaceTracker started")
 
     def stop(self) -> None:
+        """Stop the tracking thread."""
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=3.0)
         logger.info("FaceTracker stopped")
 
     def enable(self) -> None:
+        """Turn tracking on."""
         self._enabled.set()
         logger.info("FaceTracker enabled")
 
     def disable(self) -> None:
+        """Turn tracking off."""
         self._enabled.clear()
         self.face_detected = False
         self.looking_at_camera = False
@@ -143,10 +147,12 @@ class FaceTracker:
 
     @property
     def enabled(self) -> bool:
+        """Whether tracking is turned on."""
         return self._enabled.is_set()
 
     @property
     def paused_for_emotion(self) -> bool:
+        """Whether tracking is yielding to an emotion move."""
         return self.emotion_playing.is_set()
 
     def _analyze_gaze(self, face_blendshapes, transformation_matrix) -> tuple[bool, float]:
@@ -168,7 +174,7 @@ class FaceTracker:
         # --- Head pose from transformation matrix ---
         mat = np.array(transformation_matrix).reshape(4, 4)
         # Extract rotation sub-matrix — ZYX Euler angles (Tait-Bryan)
-        r00, r10, r20 = mat[0, 0], mat[1, 0], mat[2, 0]
+        r20 = mat[2, 0]
         r21, r22 = mat[2, 1], mat[2, 2]
 
         # Yaw (Y rotation) and pitch (X rotation) in degrees

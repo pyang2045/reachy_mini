@@ -8,7 +8,6 @@ from math import gcd
 
 import numpy as np
 import scipy.signal
-
 from reachy_mini import ReachyMini
 
 logger = logging.getLogger(__name__)
@@ -35,6 +34,7 @@ class VoiceChat:
     """
 
     def __init__(self, mini: ReachyMini, emotion_playing: threading.Event) -> None:
+        """Set up idle state; nothing connects until started."""
         self.mini = mini
         self.emotion_playing = emotion_playing
 

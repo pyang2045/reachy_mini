@@ -65,8 +65,9 @@ class BuddyService:
 
     def _evict_stale(self) -> None:
         cutoff = self._clock() - BUDDY_TUNING["session_idle_evict_seconds"]
-        for sid in [s for s, t in self._trackers.items() if t.last_seen < cutoff]:
-            del self._trackers[sid]
+        for sid in [s for s, t in list(self._trackers.items()) if t.last_seen < cutoff]:
+            # pop, not del: routes run in a threadpool and may race here
+            self._trackers.pop(sid, None)
 
     def handle_event(self, event: dict[str, Any]) -> str:
         """Fold an event in and react if both gates open."""

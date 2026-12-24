@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -10,7 +11,12 @@ from .tracker import BUDDY_TUNING, Signal
 
 logger = logging.getLogger(__name__)
 
-GEMINI_TEXT_MODEL = "gemini-2.5-flash"
+GEMINI_TEXT_MODEL = os.environ.get("REACHY_BUDDY_MODEL", "gemini-2.5-flash")
+
+# Thinking tokens count against this limit, so a cap sized for the one-line
+# answer alone would be used up before any JSON is written. Line length is
+# enforced by the schema and parse_reaction, not by this cap.
+MAX_OUTPUT_TOKENS = 2048
 
 MOODS = ("idle", "attention", "success", "greeting")
 
@@ -40,6 +46,7 @@ REASON_BLURBS = {
     "long_turn": "that turn took a very long time",
     "red_to_green": "tests just went green after failing",
     "idle_return": "the human walked away and has come back",
+    "pet": "the human reached over and gave you a pat",
     "end_of_turn": "a turn just finished, nothing special about it",
 }
 
@@ -123,7 +130,7 @@ def _generate(
                 system_instruction=system,
                 response_mime_type="application/json",
                 response_schema=schema,
-                max_output_tokens=200,
+                max_output_tokens=MAX_OUTPUT_TOKENS,
                 temperature=1.0,
             ),
         )

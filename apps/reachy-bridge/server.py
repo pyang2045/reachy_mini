@@ -13,17 +13,17 @@ from typing import AsyncIterator, Optional
 
 import numpy as np
 import soundfile as sf
+from fastapi import FastAPI
+from reachy_mini import ReachyMini
+from reachy_mini.motion.recorded_move import RecordedMoves
+
 from buddy.routes import BuddyService, init_buddy
 from buddy.routes import router as buddy_router
 from face_tracker import FaceTracker
-from fastapi import FastAPI
 from routes import EMOTION_CATEGORIES, PlayRequest, init_routes
 from routes import router as bridge_router
 from tts import generate_speech
 from voice_chat import VoiceChat
-
-from reachy_mini import ReachyMini
-from reachy_mini.motion.recorded_move import RecordedMoves
 
 LOG_FILE = Path(__file__).parent / "bridge.log"
 LOG_MAX_BYTES = 1 * 1024 * 1024  # 1 MB
@@ -70,6 +70,7 @@ class BridgeState:
     """Holds the persistent SDK connection, emotion library, and work queue."""
 
     def __init__(self) -> None:
+        """Set up idle state; nothing connects until started."""
         self.queue: Queue[PlayRequest] = Queue()
         self.mini: Optional[ReachyMini] = None
         self.emotions: Optional[RecordedMoves] = None
@@ -81,6 +82,7 @@ class BridgeState:
         self.face_tracker: Optional[FaceTracker] = None
 
     def start(self) -> None:
+        """Connect to the robot and start the worker, tracker, chat, and buddy."""
         logger.info("Connecting to Reachy Mini...")
         self.mini = ReachyMini(media_backend="default")
         logger.info("Loading emotions library...")
@@ -115,6 +117,7 @@ class BridgeState:
         logger.info("Bridge service ready")
 
     def stop(self) -> None:
+        """Stop everything started by start() and disconnect."""
         self.running = False
         if self.voice_chat:
             self.voice_chat.stop_session()
@@ -171,7 +174,11 @@ class BridgeState:
                 tts_path: Optional[Path] = None
                 if req.tts_text:
                     logger.info(f"Generating TTS: {req.tts_text!r}")
-                    tts_path = generate_speech(req.tts_text)
+                    try:
+                        tts_path = generate_speech(req.tts_text)
+                    except Exception as e:
+                        # Lose the voice, keep the body language.
+                        logger.warning(f"TTS failed, playing emotion only: {e}")
 
                 # Pause face tracking during playback
                 self.emotion_playing.set()
@@ -217,6 +224,7 @@ init_routes(state)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Run the bridge for as long as the app is up."""
     state.start()
     yield
     state.stop()

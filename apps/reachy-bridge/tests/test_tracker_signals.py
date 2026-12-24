@@ -230,3 +230,19 @@ def test_different_test_command_resets_red_tracking():
     assert signal is not None
     assert signal.reason == "red_to_green"
     assert signal.detail["failures"] == 2
+
+
+def test_edits_between_failures_do_not_reset_the_streak():
+    # fail, tweak, fail, tweak, fail is the struggle this signal exists for.
+    t = tracker()
+    edit = {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "/x/a.py"},
+    }
+    t.observe(failure())
+    t.observe(edit)
+    t.observe(failure())
+    t.observe(edit)
+
+    assert t.observe(failure()).reason == "fail_streak"
