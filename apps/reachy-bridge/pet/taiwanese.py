@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 
@@ -157,12 +158,53 @@ def tailo(poj: str) -> str:
     return unicodedata.normalize("NFC", _SYLLABLE.sub(_syllable, text))
 
 
-_HANZI = re.compile(r"[\u3400-\u9fff]")
-
-
 def usable(line: str) -> bool:
-    """Whether a translation is romanized throughout, so the voice can read it."""
-    return any(c.isalpha() for c in line) and not _HANZI.search(line)
+    """Whether a translation is letters throughout, so the voice can read it."""
+    return any(c.isalpha() for c in line) and not re.search(r"[\u3400-\u9fff\d]", line)
+
+
+# 一點, 千萬別 and 萬一 are words, not amounts.
+_NUMBER = re.compile(
+    r"(?!一點(?![半鐘整零一二三四五十])|千萬[別不要記]|萬一|一一)"
+    r"(?:[零一二兩三四五六七八九十百千萬]{2,}|[一二兩三四五六七八九十](?=[點度元歲]))"
+)
+_LATIN = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+# Words that the dictionary lacks or reads differently.
+_READINGS = {"哇": "uah", "紮": "tsah"}
+
+
+def _by_dictionary(hanzi: str) -> str:
+    from taibun import Converter
+
+    for word, reading in _READINGS.items():
+        hanzi = hanzi.replace(word, f" {reading} ")
+    return str(Converter(system="Tailo", sandhi="none").get(hanzi)).strip()
+
+
+def romanize(
+    text: str,
+    translate: Callable[[str, str], str],
+    look_up: Callable[[str], str] = _by_dictionary,
+) -> str:
+    """Turn a Mandarin line into Tâi-lô; empty if it cannot be trusted.
+
+    Going through Hanzi gives better words than straight to letters. But the
+    translator then garbles numbers, so a dictionary reads lines that have any.
+    It also translates English names such as "bug", so those lines go straight.
+    """
+    if names := _LATIN.findall(text):
+        line = tailo(translate(text, "POJ"))
+        kept = all(name.casefold() in line.casefold() for name in names)
+        return line if kept and usable(line) and not _NUMBER.search(text) else ""
+    hanzi = translate(text, "HAN")
+    numbers = _NUMBER.findall(text)
+    if numbers:
+        if any(number not in hanzi for number in numbers):
+            return ""
+        line = look_up(hanzi)
+    else:
+        line = tailo(translate(hanzi, "POJ"))
+    return line if usable(line) else ""
 
 
 # -- Models -------------------------------------------------------------------
@@ -207,25 +249,27 @@ class Taiwanese:
             dtype=np.float32,
         )
 
-    def translate(self, text: str) -> str:
-        """Turn a Mandarin line into Tâi-lô; empty if it did not work."""
+    def _translated(self, text: str, script: str) -> str:
+        """Run the translator once, into Hanzi (HAN) or Pe̍h-ōe-jī (POJ)."""
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
 
-        prompt = f"[TRANS]\n{spell_numbers(text)}\n[/TRANS]\n[POJ]\n"
         written = ""
         for piece in stream_generate(
             self._translator,
             self._tokenizer,
-            self._tokenizer.encode(prompt),
+            self._tokenizer.encode(f"[TRANS]\n{text}\n[/TRANS]\n[{script}]\n"),
             max_tokens=MAX_WORDS,
             sampler=make_sampler(temp=0.0),
         ):
             written += piece.text
-            if "[/" in written or "\n" in written.lstrip():
+            if "\n" in written.lstrip():
                 break
-        line = tailo(written.strip().split("\n")[0].split("[/")[0]).strip()
-        return line if usable(line) else ""
+        return written.strip().split("\n")[0].split("[/")[0].strip()
+
+    def translate(self, text: str) -> str:
+        """Turn a Mandarin line into Tâi-lô; empty if it did not work."""
+        return romanize(spell_numbers(text), self._translated)
 
     def read(self, line: str) -> Audio:
         """Say a line of Tâi-lô. The whole line is made before any of it plays."""

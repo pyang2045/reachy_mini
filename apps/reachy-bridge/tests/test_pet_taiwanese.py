@@ -73,3 +73,36 @@ def test_a_translation_with_leftover_hanzi_is_not_read():
     assert taiwanese.usable("Lí hó!")
     assert not taiwanese.usable("Lí 好")
     assert not taiwanese.usable("。")
+
+
+def test_lines_go_through_hanzi_and_numbers_through_the_dictionary():
+    answers = {
+        ("別擔心", "HAN"): "免煩惱",
+        ("免煩惱", "POJ"): "Bián hoân-ló",
+        ("今天二十三度", "HAN"): "今仔日二十三度",
+        ("你的 bug 修好了嗎", "POJ"): "Lí ê bug siu-hó--ah--bô",
+        ("你的 bug 呢", "POJ"): "Lí ê chhàu-thâng--leh",
+        ("現在七點", "HAN"): "這馬暗時",
+    }
+
+    def romanize(text):
+        return taiwanese.romanize(
+            text, lambda t, s: answers[t, s], lambda hanzi: "Kin-á-ji̍t jī-tsa̍p-sann tōo"
+        )
+
+    assert romanize("別擔心") == "Bián huân-ló"
+    assert romanize("今天二十三度") == "Kin-á-ji̍t jī-tsa̍p-sann tōo"
+    assert romanize("你的 bug 修好了嗎") == "Lí ê bug siu-hó--ah--bô"
+    assert romanize("你的 bug 呢") == ""  # the word was lost
+    assert romanize("現在七點") == ""  # so was the hour
+
+
+def test_the_dictionary_reads_numbers():
+    pytest.importorskip("taibun")
+    line = taiwanese._by_dictionary("哇，今仔日台北二十三度")
+    assert "tsa̍p-sann" in line and taiwanese.usable(line)
+
+
+@pytest.mark.parametrize("words", ["我有一點累", "千萬別忘記", "萬一下雨"])
+def test_words_that_look_like_numbers_are_not(words):
+    assert not taiwanese._NUMBER.search(words)
