@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from face_tracker import Aim, FaceSearch, FaceTracker
+from face_tracker import Aim, FaceSearch, FaceTracker, Face, Faces
 from pet.emotions import pose
 from pet.motion import to_head, to_pose
 
@@ -90,3 +90,23 @@ def test_the_view_is_the_latest_picture():
 
     tracker._picture, tracker._last_frame = "tracked", time.monotonic()
     assert tracker.view() == "tracked"
+
+
+@pytest.fixture
+def faces(monkeypatch):
+    monkeypatch.setattr("face_tracker.cv2.FaceDetectorYN", SimpleNamespace(create=lambda *a: None))
+    return Faces()
+
+
+def test_the_largest_clear_face_is_followed_first(faces):
+    small, large, doubtful = Face(100, 100, 50), Face(600, 300, 90), Face(900, 300, 200)
+    assert faces.choose([(small, 0.9), (large, 0.8), (doubtful, 0.5)]) == large
+
+
+def test_it_stays_with_a_face_unless_somebody_is_clearly_closer(faces):
+    faces._last = Face(600, 300, 90)
+    same, other, closer = Face(620, 310, 85), Face(200, 300, 100), Face(200, 300, 150)
+    assert faces.choose([(same, 0.45), (other, 0.9)]) == same
+    assert faces.choose([(same, 0.45), (closer, 0.9)]) == closer
+    assert faces.choose([(Face(100, 100, 85), 0.45)]) is None
+    assert faces.choose([(same, 0.3)]) is None
