@@ -1,4 +1,4 @@
-"""Live voice chat with the pet, running entirely on this machine.
+"""Live voice chat with the pet, on models that run on this machine.
 
 Two threads do the work. The listening thread reads the microphone and decides
 whose turn it is. The model thread hears, thinks and speaks; every model call
@@ -11,12 +11,13 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any, Optional
 
 import numpy as np
 
 from buddy.state import Persona
-from pet import script
+from pet import lookup, script
 from pet.models import VOICE_RATE, LocalModels
 from pet.mood import Mood
 from pet.motion import MotionMixer
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 GREET_AFTER = 5 * 60.0  # greet again only after this long without a chat
 FORGET_AFTER = 15 * 60.0  # start a new conversation after this long
 CHAT_LULL = 60.0  # a chat this quiet no longer holds back other reactions
+LOOKUP_PATIENCE = 10.0  # then say that nothing was found
 AUDIO_LINGER = 5.0  # keep the audio device open this long after the last use
 TURN_CHECK_TIMEOUT = 0.3
 MAX_UTTERANCE = 30 * SAMPLE_RATE
@@ -49,6 +51,7 @@ class VoiceChat:
         load_models: Callable[[], Any] = LocalModels,
         load_detector: Callable[[], Any] = SpeechDetector,
         clock: Callable[[], float] = time.monotonic,
+        look_up: Callable[[str, str], str] = lookup.look_up,
     ) -> None:
         """Set up idle state; nothing loads until start()."""
         self._mini = mini
@@ -58,6 +61,9 @@ class VoiceChat:
         self._load_models = load_models
         self._load_detector = load_detector
         self._clock = clock
+        self._look_up = look_up
+        self._lookups = ThreadPoolExecutor(2, thread_name_prefix="pet-lookup")
+        self._looked_up = ""  # the last answer the conversation has not seen
 
         self._models: Optional[Any] = None
         self._speaker: Optional[Speaker] = None
@@ -116,6 +122,7 @@ class VoiceChat:
         if self._listener:
             self._listener.join(timeout=2.0)
         self._worker.shutdown(wait=False, cancel_futures=True)
+        self._lookups.shutdown(wait=False, cancel_futures=True)
 
     # -- Session control (gaze and REST) ------------------------------------
 
@@ -266,36 +273,104 @@ class VoiceChat:
             now = self._clock()
             if self._last_chat is not None and now - self._last_chat > FORGET_AFTER:
                 models.forget()
+                self._looked_up = ""
             persona = self._persona()
-            system = script.system_prompt(
+            who = (
                 persona.name if persona else script.DEFAULT_NAME,
                 persona.personality if persona else script.DEFAULT_PERSONALITY,
             )
-            prompt = script.with_feeling(text, self._mood.feeling())
+            system = (script.chat_prompt if lookup.ENABLED else script.system_prompt)(
+                *who
+            )
+            prompt = script.with_feeling(text, self._mood.feeling(), self._looked_up)
+            self._looked_up = ""
             self._last_chat = now
             self._mood.note_chat()
 
-            reader = script.ReplyReader()
-            stream = models.reply(system, prompt)
-            first = True
-            try:
-                for piece in stream:
-                    if cancel.is_set():
-                        break
-                    for line in reader.feed(piece):
-                        self._speak(line, cancel, stopped_at if first else None)
-                        first = False
-            finally:
-                stream.close()
-            for line in reader.finish():
-                self._speak(line, cancel, stopped_at if first else None)
-                first = False
+            said, asked = self._say_stream(
+                models.reply(system, prompt), cancel, stopped_at
+            )
+            if asked and lookup.ENABLED and not cancel.is_set():
+                self._answer_from(
+                    asked, text, script.system_prompt(*who), cancel, stopped_at, said
+                )
             self.turn_count += 1
         except Exception:
             logger.exception("Voice chat: reply failed")
         finally:
             self.is_thinking = False
             self._last_chat = self._clock()
+
+    def _say_stream(
+        self, stream: Any, cancel: threading.Event, stopped_at: Optional[float]
+    ) -> tuple[str, Optional[tuple[str, str]]]:
+        """Speak a reply as it is written.
+
+        Returns what was said, and what the reply asked to look up, if anything.
+        """
+        reader = script.ReplyReader()
+        said = ""
+        try:
+            for piece in stream:
+                if cancel.is_set() or reader.lookup:
+                    break
+                for line in reader.feed(piece):
+                    self._speak(line, cancel, None if said else stopped_at)
+                    said += line.text
+        finally:
+            stream.close()
+        if not cancel.is_set():
+            for line in reader.finish():
+                self._speak(line, cancel, None if said else stopped_at)
+                said += line.text
+        return said, reader.lookup
+
+    def _answer_from(
+        self,
+        asked: tuple[str, str],
+        question: str,
+        system: str,
+        cancel: threading.Event,
+        stopped_at: float,
+        said: str,
+    ) -> None:
+        """Look something up and answer from it.
+
+        The results come from the web, so they never enter the conversation,
+        and an answer that asks for another lookup is not given one.
+        """
+        models = self._models
+        if models is None:
+            return
+        started = self._clock()
+        found = self._lookups.submit(self._look_up, *asked)
+        if not said:
+            waiting = script.LOOKING_UP[script.language_of(question)]
+            self._speak(script.Line("curious", waiting), cancel, stopped_at)
+        self.is_thinking = True
+        facts: Optional[str] = None
+        while not cancel.is_set():
+            try:
+                facts = found.result(timeout=0.05)
+                break
+            except FutureTimeout:
+                if self._clock() - started > LOOKUP_PATIENCE:
+                    logger.warning("Voice chat: %s lookup took too long", asked[0])
+                    break
+            except Exception as e:
+                # The message could repeat what was asked, so only its type.
+                logger.warning(
+                    "Voice chat: %s lookup failed: %s", asked[0], type(e).__name__
+                )
+                break
+        if cancel.is_set():
+            return
+        logger.info(
+            "Voice chat: %s lookup took %.1f s", asked[0], self._clock() - started
+        )
+        self._looked_up, _ = self._say_stream(
+            models.stream(system, script.from_facts(question, facts)), cancel, None
+        )
 
     def _speak(
         self,

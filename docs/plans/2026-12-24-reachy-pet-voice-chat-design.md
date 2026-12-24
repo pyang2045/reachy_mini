@@ -20,6 +20,7 @@ describes the hooks, the reaction gates and the `/buddy` commands.
 
 | Question | Choice | Why |
 |---|---|---|
+| Going online | Weather and web search only, when asked | The user asked for it on 2026-12-24 |
 | Where the voice runs | On the Mac, not a cloud service | The user's choice. Audio and transcripts stay on the machine |
 | Pipeline | Separate listening, thinking and speaking models, streamed | Emotion tags can steer both voice and motion, and each part can be swapped |
 | Voice | Qwen3-TTS, voice "Vivian" | Natural, youthful female voice that speaks both languages and takes a style per line |
@@ -85,6 +86,24 @@ Claude Code reactions are held back while someone is chatting, except requests f
 from the older emotion hook.
 
 `/buddy off` stops all unprompted speech. Chat still works.
+
+## Weather and web search
+
+The model starts its reply with `[weather: place]` or `[search: words]` when a question needs
+current information, so ordinary replies are not slowed down. The pet says "我查一下喔" while
+`pet/lookup.py` asks Open-Meteo (free for non-commercial use, data under CC BY 4.0) or Tavily
+(works without a key up to an unpublished limit).
+
+- Only the words looked up leave the Mac. Claude Code transcripts are never part of a
+  conversation, so they cannot end up in a search.
+- Web text is untrusted. It is trimmed and used for one answer outside the conversation. That
+  answer can only be spoken: it cannot start another lookup.
+
+| Variable | Default | Use |
+|---|---|---|
+| `REACHY_PET_CITY` | none | City for weather questions that do not name one |
+| `TAVILY_API_KEY` | none | Your own search quota |
+| `REACHY_PET_LOOKUP` | `1` | `0` keeps the pet offline |
 
 ## Failure behaviour
 

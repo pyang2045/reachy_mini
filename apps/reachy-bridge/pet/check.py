@@ -15,8 +15,8 @@ import numpy as np
 import scipy.signal
 import soundfile as sf
 
+from . import lookup, script
 from . import models as pet_models
-from . import script
 from .turns import SAMPLE_RATE, Audio
 
 VOICES = ("Vivian", "Serena")
@@ -33,6 +33,65 @@ QUESTIONS = (
 )
 
 
+# What each question should make the pet look up, if anything.
+LOOKUPS = (
+    ("你好，你今天過得怎麼樣？", None),
+    ("明天台北會下雨嗎？", "weather"),
+    ("今天天氣怎麼樣？", "weather"),
+    ("我寫程式寫得好累喔。", None),
+    ("幫我查一下最近有什麼新聞。", "search"),
+    ("為什麼天空是藍色的？", None),
+    ("現在幾點了？", None),
+    ("Is it cold in London today?", "weather"),
+    ("講一個故事給我聽。", None),
+    ("昨天的棒球比賽誰贏了？", "search"),
+    ("What is the latest iPhone?", "search"),
+    ("我有點難過。", None),
+)
+
+
+def check_lookups(models: pet_models.LocalModels) -> None:
+    """Ask questions with and without a need to go online, and answer them."""
+    who = (script.DEFAULT_NAME, script.DEFAULT_PERSONALITY)
+    right = 0
+    for question, wanted in LOOKUPS:
+        reader = script.ReplyReader()
+        said = []
+        start = time.perf_counter()
+        for piece in models.reply(
+            script.chat_prompt(*who), script.with_feeling(question, "calm")
+        ):
+            said += reader.feed(piece)
+            if reader.lookup:
+                break
+        said += reader.finish()
+        kind = reader.lookup[0] if reader.lookup else None
+        right += kind == wanted
+        print(f"\n  Asked:  {question}\n  Wanted: {wanted}  Chose: {reader.lookup}")
+        if reader.lookup:
+            decided = time.perf_counter()
+            facts = None
+            try:
+                facts = lookup.look_up(*reader.lookup)
+            except Exception as e:
+                print(f"  Lookup failed: {type(e).__name__}: {e}")
+            found = time.perf_counter()
+            answer = "".join(
+                models.stream(
+                    script.system_prompt(*who), script.from_facts(question, facts)
+                )
+            )
+            print(
+                f"  Decided in {decided - start:.1f} s, found in "
+                f"{found - decided:.1f} s, answered in "
+                f"{time.perf_counter() - found:.1f} s"
+            )
+            print(f"  Facts:  {(facts or 'none')[:300]!r}\n  Answer: {answer}")
+        else:
+            print("  Said:   " + " ".join(line.text for line in said))
+    print(f"\n  Right about looking up: {right} of {len(LOOKUPS)}")
+
+
 def _voice(models: pet_models.LocalModels, text: str, emotion: str) -> Audio:
     return np.concatenate(list(models.speak(text, emotion)))
 
@@ -41,11 +100,18 @@ def main() -> None:
     """Run the check."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--samples", type=Path, help="folder for voice samples")
+    parser.add_argument(
+        "--lookups", action="store_true", help="only check weather and web search"
+    )
     args = parser.parse_args()
 
     began = time.perf_counter()
     models = pet_models.LocalModels()
     print(f"Models ready in {time.perf_counter() - began:.1f} s")
+
+    if args.lookups:
+        check_lookups(models)
+        return
 
     if args.samples:
         args.samples.mkdir(parents=True, exist_ok=True)
@@ -63,7 +129,7 @@ def main() -> None:
     noise = np.random.default_rng(0).normal(0, 0.01, 2 * SAMPLE_RATE)
     print(f"\n  Heard in plain noise: {models.transcribe(noise.astype(np.float32))!r}")
 
-    system = script.system_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY)
+    system = script.chat_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY)
     for question in QUESTIONS:
         spoken = _voice(models, question, "calm")
         heard = scipy.signal.resample_poly(spoken, 2, 3).astype(np.float32)

@@ -74,3 +74,21 @@ def test_each_turn_asks_for_the_language_that_was_spoken():
 
 def test_stray_scripts_are_not_read_aloud():
     assert read("[happy] 今天สวัสดี天氣好。") == [Line("happy", "今天天氣好。")]
+
+
+@pytest.mark.parametrize(
+    "reply, spoken, lookup",
+    [
+        ("[weather: 台北]", [], ("weather", "台北")),
+        ("[weather: ]", [], ("weather", "")),
+        ("【Search：昨天 棒球！】後面", [], ("search", "昨天 棒球！")),
+        ("[happy] 我看看。[search: 新聞]", ["我看看。"], ("search", "新聞")),
+        ("[happy] 你好。", ["你好。"], None),
+    ],
+)
+def test_a_lookup_request_is_never_spoken(reply, spoken, lookup):
+    reader = ReplyReader()
+    lines = [line for c in reply for line in reader.feed(c)] + reader.finish()
+
+    assert [line.text for line in lines] == spoken
+    assert reader.lookup == lookup

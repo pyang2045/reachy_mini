@@ -1,7 +1,7 @@
 """The pet's ears, brain and voice: MLX models running on this Mac.
 
 Nothing here sends anything off the machine; the only network use is
-downloading the models once. MLX work must stay on one thread, so every method
+downloading the models once. (`lookup` is what goes online, when asked to.) MLX work must stay on one thread, so every method
 is called from the voice service's model thread.
 """
 
@@ -123,13 +123,20 @@ class LocalModels:
 
     def complete(self, system: str, prompt: str, max_tokens: int = 200) -> str:
         """Answer a single prompt, outside the conversation."""
+        return "".join(self.stream(system, prompt, max_tokens)).strip()
+
+    def stream(
+        self, system: str, prompt: str, max_tokens: int = MAX_REPLY_TOKENS
+    ) -> Iterator[str]:
+        """Stream the answer to a single prompt, outside the conversation."""
         tokens = self._tokens(
             [
                 {"role": "system", "content": system},
                 {"role": "user", "content": prompt},
             ]
         )
-        return "".join(r.text for r in self._stream(tokens, max_tokens)).strip()
+        for response in self._stream(tokens, max_tokens):
+            yield response.text
 
     def forget(self) -> None:
         """Start the next reply as a new conversation."""
