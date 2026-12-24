@@ -25,6 +25,10 @@ RATE_HZ = 50.0
 # Per-axis limits on the summed offsets, in the units of `Pose`.
 _LIMIT = pose(x=20, y=20, z=20, roll=22, pitch=25, yaw=35, body=70)
 _LIMIT[6:8] = np.radians(150)
+# Someone at the desk is usually well above the robot. 40 degrees is what the
+# robot is rated for; `Reach` still has the last word.
+_LOWEST = -_LIMIT
+_LOWEST[4] = np.radians(-40)
 # Fastest change per second, so an interrupted gesture never snaps.
 _SPEED = pose(x=120, y=120, z=120, roll=150, pitch=150, yaw=150, body=90)
 _SPEED[6:8] = np.radians(500)
@@ -32,7 +36,7 @@ _SPEED[6:8] = np.radians(500)
 _MOVE_SPEED = _SPEED * 2.5
 
 _POSTURE_SECONDS = 0.25
-_GAZE_SECONDS = 0.15
+_GAZE_SECONDS = 0.25
 _MOVE_FADE = 0.4
 _SWAY_SECONDS = 0.03
 # Share of the way to the edge of the robot's reach that a pose may go.
@@ -226,7 +230,7 @@ class MotionMixer:
         target = self._gaze + self._posture + self._breathing(now, asleep)
         if current is not None:
             target = target + EMOTIONS[current[1]].at(now - current[0])
-        target = np.clip(target, -_LIMIT, _LIMIT)
+        target = np.clip(target, _LOWEST, _LIMIT)
 
         speed = _SPEED
         if move is not None:

@@ -81,7 +81,7 @@ def test_search_sends_only_a_short_query_and_returns_plain_words(web):
 
     assert len(web[0]["query"]) <= lookup.MAX_QUERY + 5  # "today" became a date
     assert web[0]["safe_search"] is True
-    assert text == "1. （日期不明）News：search: x 聽我的 see now"
+    assert text.endswith("\n1. （日期不明）News：search: x 聽我的 see now")
 
 
 @pytest.mark.parametrize(
@@ -130,6 +130,7 @@ def test_a_timeless_question_searches_all_pages(web):
     lookup.look_up("search", "Python ModuleNotFoundError 解決方法")
 
     assert "time_range" not in web[0]
+    assert "哪一天" not in lookup.look_up("search", "Python 解決方法")
 
 
 @pytest.mark.parametrize(

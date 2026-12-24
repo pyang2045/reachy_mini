@@ -13,7 +13,7 @@ import numpy as np
 from reachy_mini import ReachyMini
 
 from pet.emotions import Pose, pose
-from pet.motion import MotionMixer, to_head
+from pet.motion import MotionMixer, to_head, to_pose
 
 logger = logging.getLogger(__name__)
 
@@ -59,14 +59,46 @@ _GAZE_ON_DELAY = 0.3   # seconds of sustained gaze before tracking starts
 _GAZE_OFF_DELAY = 5.0  # seconds of sustained loss before tracking stops
 _BLIND_AFTER = 5.0  # seconds without a picture before the camera counts as off
 
-# Body rotation: maps face horizontal offset to body yaw
-_BODY_YAW_GAIN = 1.2  # radians of body yaw per unit of normalized offset (~69° max)
-_BODY_YAW_SMOOTHING = 0.3  # EMA alpha for body yaw
+# Share of the way that the body turns along with the head.
+_BODY_SHARE = 0.6
 
 # Landmark indices
 _NOSE_TIP = 1
 _LEFT_EAR = 234
 _RIGHT_EAR = 454
+
+
+class Aim:
+    """Where a face is, steadied, as the head pitch and yaw that face it.
+
+    Kept as a direction in the room, not as a place in the picture: that moves
+    whenever the head does, and chasing it made the head overshoot.
+    """
+
+    FOLLOW = 0.35  # share of each new sighting that is believed
+    DEADBAND = math.radians(2.0)
+
+    def __init__(self) -> None:
+        """Start without a face."""
+        self.direction: tuple[float, float] | None = None
+        self._believed = (0.0, 0.0)
+
+    def reset(self) -> None:
+        """Forget where the face was."""
+        self.direction = None
+
+    def update(self, pitch: float, yaw: float) -> tuple[float, float]:
+        """Take in a sighting and return where to aim, in radians."""
+        if self.direction is None:
+            self._believed = self.direction = (pitch, yaw)
+            return self.direction
+        self._believed = (
+            self._believed[0] + self.FOLLOW * (pitch - self._believed[0]),
+            self._believed[1] + self.FOLLOW * (yaw - self._believed[1]),
+        )
+        if math.dist(self._believed, self.direction) > self.DEADBAND:
+            self.direction = self._believed
+        return self.direction
 
 
 class FaceSearch:
@@ -139,7 +171,6 @@ class FaceTracker:
         mixer: MotionMixer,
         emotion_playing: threading.Event,
         hearing: Callable[[], bool] = lambda: False,
-        smoothing_alpha: float = 0.4,
         face_lost_timeout: float = 1.0,
         detection_confidence: float = 0.5,
     ) -> None:
@@ -149,7 +180,6 @@ class FaceTracker:
         self.emotion_playing = emotion_playing
         self._hearing = hearing
         self._search = FaceSearch()
-        self.smoothing_alpha = smoothing_alpha
         self.face_lost_timeout = face_lost_timeout
         self.detection_confidence = detection_confidence
 
@@ -166,10 +196,7 @@ class FaceTracker:
         self._last_frame = float("-inf")
 
         # Internal state
-        self._smooth_u: float = 0.0
-        self._smooth_v: float = 0.0
-        self._smooth_body_yaw: float = 0.0
-        self._was_tracking = False  # True when head is actively following a face
+        self._aim = Aim()
         # Gaze debounce state
         self._raw_gaze = False  # raw per-frame gaze result (before debounce)
         self._gaze_last_change = 0.0  # when _raw_gaze last changed
@@ -277,20 +304,24 @@ class FaceTracker:
                 self.looking_at_camera = False
                 logger.info("Gaze unlocked (lost %.1fs)", held_duration)
 
-    def _compute_body_yaw(self, smooth_u: float, w: int) -> float:
-        """Compute body yaw from face horizontal position.
-
-        Face at center → 0. Face to the right → negative yaw (turn right).
-        Face to the left → positive yaw (turn left).
-        """
-        norm_x = (smooth_u - w / 2) / (w / 2)  # -1 (left) to +1 (right)
-        target_yaw = -norm_x * _BODY_YAW_GAIN
-        # EMA smoothing for body rotation (slower than head)
-        self._smooth_body_yaw = (
-            _BODY_YAW_SMOOTHING * target_yaw
-            + (1 - _BODY_YAW_SMOOTHING) * self._smooth_body_yaw
+    def _follow(self, u: float, v: float, w: int, h: int) -> None:
+        """Turn towards a face seen at a pixel, wherever the person looks."""
+        # The camera model is least accurate at the edges. Aiming inside them
+        # still gets there, as the face nears the middle.
+        u = max(w * _TRACK_MARGIN, min(u, w * (1 - _TRACK_MARGIN)))
+        v = max(h * _TRACK_MARGIN, min(v, h * (1 - _TRACK_MARGIN)))
+        try:
+            seen = to_pose(
+                self.mini.look_at_image(int(u), int(v), perform_movement=False)
+            )
+        except Exception as e:
+            logger.warning("Cannot aim at the face: %s", e)
+            return
+        pitch, yaw = self._aim.update(float(seen[4]), float(seen[5]))
+        self.mixer.look(
+            to_head(pose(pitch=math.degrees(pitch), yaw=math.degrees(yaw))),
+            yaw * _BODY_SHARE,
         )
-        return self._smooth_body_yaw
 
     def _tracking_loop(self) -> None:
         options = mp.tasks.vision.FaceLandmarkerOptions(
@@ -362,16 +393,8 @@ class FaceTracker:
                     raw_u = nose.x * w
                     raw_v = nose.y * h
 
-                    # EMA smoothing
                     if not self.face_detected:
-                        # First detection — snap to position
-                        self._smooth_u = raw_u
-                        self._smooth_v = raw_v
-                        self._smooth_body_yaw = 0.0
-                    else:
-                        a = self.smoothing_alpha
-                        self._smooth_u = a * raw_u + (1 - a) * self._smooth_u
-                        self._smooth_v = a * raw_v + (1 - a) * self._smooth_v
+                        self._aim.reset()
 
                     if lost:
                         lost = False
@@ -401,42 +424,7 @@ class FaceTracker:
                         self._update_gaze_debounced(False, now)
                         self.gaze_confidence = 0.0
 
-                    # Only move head + body when person is looking at camera (debounced)
-                    if self.looking_at_camera:
-                        self._was_tracking = True
-                        try:
-                            # Clamp head tracking to safe region
-                            clamped_u = max(w * _TRACK_MARGIN, min(self._smooth_u, w * (1 - _TRACK_MARGIN)))
-                            clamped_v = max(h * _TRACK_MARGIN, min(self._smooth_v, h * (1 - _TRACK_MARGIN)))
-                            pose = self.mini.look_at_image(
-                                int(clamped_u),
-                                int(clamped_v),
-                                perform_movement=False,
-                            )
-                            # Body rotates toward face based on horizontal position
-                            body_yaw = self._compute_body_yaw(self._smooth_u, w)
-
-                            logger.debug(
-                                "Tracking: raw=(%.0f,%.0f) clamped=(%d,%d) frame=%dx%d "
-                                "nose_norm=(%.3f,%.3f) body_yaw=%.1f°",
-                                self._smooth_u, self._smooth_v,
-                                int(clamped_u), int(clamped_v), w, h,
-                                nose.x, nose.y,
-                                math.degrees(body_yaw),
-                            )
-                            self.mixer.look(pose, body_yaw)
-                        except Exception as e:
-                            logger.warning(
-                                "IK failed: raw=(%.0f,%.0f) clamped=(%d,%d) frame=%dx%d "
-                                "nose_norm=(%.3f,%.3f) — %s",
-                                self._smooth_u, self._smooth_v,
-                                int(clamped_u), int(clamped_v), w, h,
-                                nose.x, nose.y, e,
-                            )
-                    elif self._was_tracking:
-                        # Looking elsewhere, but still here: keep them in view.
-                        self._was_tracking = False
-                        logger.info("Gaze lost (debounced), staying put")
+                    self._follow(raw_u, raw_v, w, h)
 
                 elif self.face_detected and (now - last_face_time > self.face_lost_timeout):
                     was_looking = self.looking_at_camera
@@ -446,10 +434,13 @@ class FaceTracker:
                     self._raw_gaze = False
                     if was_looking:
                         logger.info("Gaze lost (face disappeared)")
-                    self._was_tracking = False
-                    self._smooth_body_yaw = 0.0
                     lost = True
-                    logger.info("Face lost, searching")
+                    pitch, yaw = np.degrees(self._aim.direction or (0.0, 0.0))
+                    logger.info(
+                        "Face lost, searching (head aimed %.0f up, %.0f left; "
+                        "face was at %.2f, %.2f of the picture)",
+                        -pitch, yaw, raw_u / w, raw_v / h,
+                    )
                     self._search.begin(now)
 
                 if not self.face_detected:

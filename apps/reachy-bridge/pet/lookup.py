@@ -126,7 +126,7 @@ def weather(place: str) -> str:
     if place.replace("臺", "台").casefold() in _HERE:
         place = CITY
     if not place:
-        return "不知道主人在哪個城市。請問他想知道哪裡的天氣。"
+        return "還不知道主人在哪個城市。直接反問主人：你在哪個城市？"
     spot = _locate(place)
     data = _get(
         FORECAST_URL,
@@ -195,6 +195,8 @@ def search(query: str) -> str:
         results = _tavily(words)
         if recent:
             warning = "注意：沒有找到最近的資料，以下可能已經過時，不能當成現在的情況。\n"
+    if recent:
+        warning += "問的是會變的事，回答時要說出資料是哪一天的，不能把舊的當成今天的。\n"
     if not results:
         raise NothingFound(query)
     return warning + "\n".join(

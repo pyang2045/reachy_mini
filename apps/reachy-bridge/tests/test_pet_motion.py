@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from pet.emotions import EMOTIONS, POSTURES
-from pet.motion import _LIMIT, _SPEED, RATE_HZ, MotionMixer, Reach, to_head, to_pose
+from pet.motion import _LIMIT, _LOWEST, _SPEED, RATE_HZ, MotionMixer, Reach, to_head, to_pose
 
 
 class FakeClock:
@@ -58,7 +58,7 @@ def test_motion_stays_within_limits_and_never_snaps(mixer, clock, name):
     mixer.express(name)
     path = np.vstack([first, run(mixer, clock, 4)])
 
-    assert (np.abs(path) <= _LIMIT + 1e-9).all()
+    assert (path <= _LIMIT + 1e-9).all() and (path >= _LOWEST - 1e-9).all()
     assert (np.abs(np.diff(path, axis=0)) <= _SPEED / RATE_HZ + 1e-9).all()
 
 
