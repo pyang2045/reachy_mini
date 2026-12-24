@@ -103,7 +103,7 @@ async def voice_chat_status() -> dict:
     """Get voice chat session status."""
     vc = _state.voice_chat
     if not vc:
-        return {"ready": False, "error": None, "session_active": False, "is_paused": False, "is_listening": False, "is_thinking": False, "is_speaking": False, "turn_count": 0, "last_reply_ms": None, "feeling": None, "microphone": None}
+        return {"ready": False, "error": None, "session_active": False, "is_paused": False, "is_listening": False, "is_thinking": False, "is_speaking": False, "turn_count": 0, "last_reply_ms": None, "feeling": None}
     return {
         "ready": vc.ready,
         "error": vc.error,
@@ -115,7 +115,6 @@ async def voice_chat_status() -> dict:
         "turn_count": vc.turn_count,
         "last_reply_ms": vc.last_reply_ms,
         "feeling": _state.mood.feeling(),
-        "microphone": vc.microphone,
     }
 
 

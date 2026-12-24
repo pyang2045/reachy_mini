@@ -8,7 +8,9 @@ answer in which the pet can only talk (see `VoiceChat._answer_from`).
 import logging
 import os
 import re
+import subprocess
 from datetime import date
+from functools import cache
 from typing import Any
 
 import requests
@@ -18,8 +20,9 @@ logger = logging.getLogger(__name__)
 ENABLED = os.environ.get("REACHY_PET_LOOKUP", "1") != "0"
 # Used when someone asks about the weather without naming a place.
 CITY = os.environ.get("REACHY_PET_CITY", "")
-# Optional: search works without a key, up to a limit Tavily does not publish.
-TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")
+# Where the Tavily key is kept in the macOS keychain. Searching without a key is
+# possible, but Tavily refuses it after very few searches.
+KEYCHAIN_ITEM = "reachy-pet-tavily"
 
 TIMEOUT = 6.0
 MAX_QUERY = 80
@@ -42,6 +45,28 @@ _SKY = {
 }  # fmt: skip
 
 
+# The geocoder does not know these by their everyday names, or puts them in the
+# wrong country.
+_TAIWAN = {
+    "台北": (25.04, 121.56), "新北": (25.01, 121.46), "桃園": (24.99, 121.30),
+    "台中": (24.15, 120.67), "台南": (22.99, 120.21), "高雄": (22.63, 120.30),
+    "基隆": (25.13, 121.74), "新竹": (24.80, 120.97), "嘉義": (23.48, 120.45),
+    "苗栗": (24.56, 120.82), "彰化": (24.08, 120.54), "南投": (23.91, 120.68),
+    "雲林": (23.71, 120.54), "屏東": (22.67, 120.49), "宜蘭": (24.76, 121.75),
+    "花蓮": (23.98, 121.60), "台東": (22.76, 121.14), "澎湖": (23.57, 119.58),
+    "金門": (24.43, 118.32), "馬祖": (26.16, 119.95),
+}  # fmt: skip
+_WEATHER = re.compile(
+    r"天氣|天气|氣象|气象|氣溫|气温|溫度|温度|下雨|降雨|\b(?:weather|forecast)\b", re.I
+)
+_NOT_A_PLACE = re.compile(
+    r"預報|预报|今天|明天|後天|后天|現在|现在|今晚|明早|這週|本週|週末|周末|一週|會不會|會|嗎|的"
+    r"|\b(?:today|tomorrow|tonight|now|current|this|week|weekend|in|for|the|at)\b"
+    r"|\d+月\d+日|[\d/\-?？,，。]+",
+    re.I,
+)
+
+
 class NothingFound(RuntimeError):
     """The lookup worked but had no answer."""
 
@@ -51,7 +76,31 @@ def look_up(kind: str, words: str) -> str:
     words = " ".join(words.split())[:MAX_QUERY]
     if kind == "weather":
         return weather(words or CITY)
+    if _WEATHER.search(words):
+        # The model often asks for a search when the weather service knows better.
+        place = " ".join(_NOT_A_PLACE.sub(" ", _WEATHER.sub(" ", words)).split())
+        try:
+            return weather(place or CITY)
+        except NothingFound:
+            pass  # not a place: "typhoon forecast", say
     return search(words)
+
+
+@cache
+def tavily_key() -> str:
+    """Return the user's Tavily key from the environment or keychain, or ""."""
+    if key := os.environ.get("TAVILY_API_KEY", ""):
+        return key
+    try:
+        found = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_ITEM, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""  # not a Mac, or the keychain is locked
+    return found.stdout.strip() if found.returncode == 0 else ""
 
 
 def weather(place: str) -> str:
@@ -88,8 +137,12 @@ def weather(place: str) -> str:
 
 
 def _locate(place: str) -> dict[str, Any]:
-    # The geocoder knows 台北 but not always 台北市.
-    for name in dict.fromkeys((place, place.rstrip("市縣"))):
+    place = place.replace("臺", "台")
+    short = place.rstrip("市縣县")
+    if short in _TAIWAN:
+        latitude, longitude = _TAIWAN[short]
+        return {"name": short, "latitude": latitude, "longitude": longitude}
+    for name in dict.fromkeys((place, short, f"{short}市")):
         if len(name) < 2:
             continue
         found = _get(GEOCODING_URL, name=name, count=1, language="zh")
@@ -102,9 +155,10 @@ def search(query: str) -> str:
     """Return short extracts from the best web pages."""
     if not query:
         raise NothingFound("nothing to search for")
+    key = tavily_key()
     headers = (
-        {"Authorization": f"Bearer {TAVILY_KEY}"}
-        if TAVILY_KEY
+        {"Authorization": f"Bearer {key}"}
+        if key
         else {"X-Tavily-Access-Mode": "keyless"}
     )
     response = requests.post(

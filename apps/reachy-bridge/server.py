@@ -21,7 +21,7 @@ from buddy.routes import BuddyService, init_buddy
 from buddy.routes import router as buddy_router
 from buddy.state import load_persona
 from face_tracker import FaceTracker
-from pet import script
+from pet import devices, script
 from pet.mood import IdleLife, Mood
 from pet.motion import MotionMixer
 from routes import EMOTION_CATEGORIES, PlayRequest, init_routes
@@ -83,6 +83,9 @@ class BridgeState:
         """Connect to the robot and start the worker, tracker, chat, and buddy."""
         logger.info("Connecting to Reachy Mini...")
         self.mini = ReachyMini(media_backend="default")
+        if devices.ENABLED:
+            logger.info("Checking the robot's microphone, speaker and camera...")
+            devices.check(self.mini.media)
         logger.info("Loading emotions library...")
         try:
             self.emotions = RecordedMoves(EMOTIONS_DATASET)
@@ -319,7 +322,13 @@ init_routes(state)
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Run the bridge for as long as the app is up."""
-    state.start()
+    try:
+        state.start()
+    except devices.DeviceError as e:
+        for problem in e.problems:
+            logger.error("Cannot start: %s", problem)
+        state.stop()
+        raise
     yield
     state.stop()
 

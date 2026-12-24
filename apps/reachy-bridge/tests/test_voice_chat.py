@@ -9,13 +9,7 @@ import pytest
 
 from pet.mood import Mood
 from pet.turns import FRAME, FRAME_SECONDS
-from voice_chat import (
-    AUDIO_LINGER,
-    REST_AFTER,
-    VoiceChat,
-    VoiceUnavailable,
-    microphone_name,
-)
+from voice_chat import AUDIO_LINGER, REST_AFTER, VoiceChat, VoiceUnavailable
 
 
 class FakeMedia:
@@ -433,21 +427,3 @@ def test_a_microphone_without_sound_is_reported(caplog):
     said = [r.message for r in caplog.records]
     assert len(said) == 2
     assert "only silence" in said[0] and "working" in said[1]
-
-
-@pytest.mark.parametrize(
-    "source, expected", [("autoaudiosrc", "default"), ("alsasrc", "the robot's mic")]
-)
-def test_the_microphone_in_use_is_named(source, expected):
-    gi = pytest.importorskip("gi")
-    gi.require_version("Gst", "1.0")
-    from gi.repository import Gst
-
-    Gst.init(None)
-    robot = Robot()
-    robot.media = FakeMedia()
-    robot.media._pipeline = Gst.Pipeline.new(None)
-    robot.media._pipeline.add(Gst.ElementFactory.make(source))
-    robot.media._pipeline.add(Gst.ElementFactory.make("appsrc"))
-
-    assert expected in microphone_name(robot.media)

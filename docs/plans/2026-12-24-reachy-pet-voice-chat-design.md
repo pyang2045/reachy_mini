@@ -96,8 +96,14 @@ from the older emotion hook.
 
 The model starts its reply with `[weather: place]` or `[search: words]` when a question needs
 current information, so ordinary replies are not slowed down. The pet says "我查一下喔" while
-`pet/lookup.py` asks Open-Meteo (free for non-commercial use, data under CC BY 4.0) or Tavily
-(works without a key up to an unpublished limit).
+`pet/lookup.py` asks Open-Meteo (free for non-commercial use, data under CC BY 4.0) or Tavily.
+
+Web search needs a free Tavily key: without one, Tavily refused every search in the first test.
+Save it in the macOS keychain, which asks for it without showing it:
+
+```bash
+security add-generic-password -U -a "$USER" -s reachy-pet-tavily -w
+```
 
 - Only the words looked up leave the Mac. Claude Code transcripts are never part of a
   conversation, so they cannot end up in a search.
@@ -107,11 +113,14 @@ current information, so ordinary replies are not slowed down. The pet says "我�
 | Variable | Default | Use |
 |---|---|---|
 | `REACHY_PET_CITY` | none | City for weather questions that do not name one |
-| `TAVILY_API_KEY` | none | Your own search quota |
+| `TAVILY_API_KEY` | from the keychain | Your Tavily key |
 | `REACHY_PET_LOOKUP` | `1` | `0` keeps the pet offline |
 
 ## Failure behaviour
 
+- The robot's own microphone, speaker or camera is missing, blocked by macOS, or gives no sound
+  or pictures: the pet stops at startup and says which. It never uses the computer's own
+  devices. `REACHY_PET_CHECK_DEVICES=0` skips the check, for simulation.
 - Models missing or not a Mac: the pet still moves, tracks faces and idles.
   `/voice-chat/status` gives the reason.
 - Notices from the older emotion hook, such as "I need your approval", fall back to macOS

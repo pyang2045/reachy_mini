@@ -212,3 +212,21 @@ def test_hook_reactions_do_not_cut_into_a_chat(client, monkeypatch):
     assert play(category="attention", tts_text="I need you") == "queued"
     chat.in_conversation = False
     assert play(category="success") == "queued"
+
+
+def test_the_pet_does_not_start_without_the_robots_devices(monkeypatch):
+    closed = []
+    robot = SimpleNamespace(media=None, __exit__=lambda *_: closed.append(True))
+    state = server.BridgeState()
+
+    def refuse(media):
+        raise server.devices.DeviceError(["The robot's camera was not found."])
+
+    monkeypatch.setattr(server, "state", state)
+    monkeypatch.setattr(server, "ReachyMini", lambda **_: robot)
+    monkeypatch.setattr(server.devices, "check", refuse)
+
+    with pytest.raises(server.devices.DeviceError, match="camera"):
+        with TestClient(server.app):
+            pass
+    assert closed and state.mixer is None
