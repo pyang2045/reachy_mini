@@ -7,6 +7,7 @@ is called from the voice service's model thread.
 
 import logging
 import os
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Optional
@@ -213,20 +214,40 @@ class LocalModels:
     def learn_taiwanese(self) -> None:
         """Load the Taiwanese voice, unless it is loaded already."""
         if self._taiwanese is None:
+            started = time.monotonic()
             self._taiwanese = taiwanese.Taiwanese()
+            logger.info("Pet: Taiwanese loaded in %.1f s", time.monotonic() - started)
 
-    def speak_taiwanese(self, text: str, emotion: str) -> Iterator[Audio]:
+    def speak_taiwanese(
+        self, text: str, emotion: str, ahead: float = 0.0
+    ) -> Iterator[Audio]:
         """Say a Mandarin line in Taiwanese, as 24 kHz mono audio.
 
+        `ahead` is how many seconds of speech are still to play. The more there
+        are, the more care the line gets.
         Falls back to saying it as written if it cannot be translated. An empty
         piece comes between the slow steps, so that the caller can stop there.
         """
         self.learn_taiwanese()
         assert self._taiwanese is not None
-        line = self._taiwanese.translate(text)
+        steps, careful = taiwanese.pace(ahead)
+        started = time.monotonic()
+        line = self._taiwanese.translate(text, careful)
+        translated = time.monotonic()
         yield np.zeros(0, dtype=np.float32)
         if not line:
             logger.warning("Pet: a line could not be put into Taiwanese")
             yield from self.speak(text, emotion)
             return
-        yield self._taiwanese.read(line)
+        reading = time.monotonic()
+        audio = self._taiwanese.read(line, steps)
+        # Timing only: what is said is never logged.
+        logger.info(
+            "Pet: Taiwanese line of %.1f s: translated in %.2f s, voiced in %.2f s "
+            "(%d steps)",
+            len(audio) / VOICE_RATE,
+            translated - started,
+            time.monotonic() - reading,
+            steps,
+        )
+        yield audio

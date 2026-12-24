@@ -17,7 +17,7 @@ from typing import Any, Optional
 import numpy as np
 
 from buddy.state import Persona
-from pet import lookup, person, script, sight, taiwanese, volume
+from pet import lookup, person, script, settings, sight, taiwanese, volume
 from pet.models import VOICE_RATE, LocalModels
 from pet.mood import Mood
 from pet.motion import MotionMixer
@@ -118,6 +118,7 @@ class VoiceChat:
         try:
             detector = self._load_detector()
             models = self._load_models()
+            self._recall_taiwanese(models)
             self._speaker = Speaker(self._mini.media, VOICE_RATE, self._clock)
         except Exception as e:
             # The pet still moves and tracks faces without its voice.
@@ -132,6 +133,16 @@ class VoiceChat:
         logger.info("Voice chat ready")
         if not self._off:
             self._open()
+
+    def _recall_taiwanese(self, models: Any) -> None:
+        """Load Taiwanese at startup if it was ever used, to save a wait later."""
+        if settings.load("taiwanese") is not True or not taiwanese.installed():
+            return
+        try:
+            models.learn_taiwanese()
+        except Exception:
+            # Asking for it tries again, and then says so if it fails.
+            logger.exception("Voice chat: the Taiwanese voice did not load")
 
     def shutdown(self) -> None:
         """Stop everything for good."""
@@ -448,6 +459,7 @@ class VoiceChat:
                 logger.exception("Voice chat: the Taiwanese voice did not load")
                 self._taiwanese = False
                 return "", lines["failed"]
+        settings.save("taiwanese", True)
         if ask == "once":
             self._taiwanese_once = True
             return "", ""
@@ -602,7 +614,8 @@ class VoiceChat:
         self._open_audio()
         in_taiwanese = self._taiwanese or self._taiwanese_once
         if in_taiwanese and script.language_of(line.text) == "chinese":
-            speech = models.speak_taiwanese(line.text, line.emotion)
+            ahead = speaker.next_sound_at - self._clock()
+            speech = models.speak_taiwanese(line.text, line.emotion, ahead)
         else:
             speech = models.speak(line.text, line.emotion)
         started = False

@@ -27,8 +27,11 @@ VOICE = HOME / "taigi-voice" / "omnivoice-taigi-bf16"
 CLIP = HOME / "taigi-voice" / "vivian-ref.wav"
 CLIP_WORDS = HOME / "taigi-voice" / "vivian-ref.txt"
 
+# "quick" starts talking sooner. "best" takes full care of every line, and the
+# person waits for it.
+QUICK = os.environ.get("REACHY_PET_TAIWANESE_PACE", "quick") != "best"
 # More steps sound better and take longer: 32 is about 2.5 s a line, 8 is 0.7 s.
-STEPS = int(os.environ.get("REACHY_PET_TAIWANESE_STEPS", "32"))
+FULL_STEPS = 32
 RATE = 24000
 MAX_WORDS = 200  # tokens in a translated line
 
@@ -36,6 +39,17 @@ MAX_WORDS = 200  # tokens in a translated line
 def installed() -> bool:
     """Whether the translator and the voice are on this machine."""
     return all(p.exists() for p in (TRANSLATOR, VOICE, CLIP, CLIP_WORDS))
+
+
+def pace(ahead: float) -> tuple[int, bool]:
+    """Choose the voice's steps, and whether to translate with full care.
+
+    `ahead` is how many seconds of speech are still to play: the time in which
+    this line can be made without the person noticing.
+    """
+    if not QUICK or ahead > 4.5:
+        return FULL_STEPS, True
+    return (16 if ahead > 2.0 else 8), False
 
 
 # -- What the person asks for -------------------------------------------------
@@ -221,12 +235,15 @@ def romanize(
     text: str,
     translate: Callable[[str, str], str],
     look_up: Callable[[str], str] = _by_dictionary,
+    careful: bool = True,
 ) -> str:
     """Turn a Mandarin line into Tâi-lô; empty if it cannot be trusted.
 
     Going through Hanzi gives better words than straight to letters. But the
     translator then garbles numbers, so a dictionary reads lines that have any.
     It also translates English names such as "bug", so those lines go straight.
+    Unless `careful`, the dictionary reads every line it can, which saves the
+    translator's second run but misses some of the ways that tones soften.
     """
     if names := _LATIN.findall(text):
         line = tailo(translate(text, "POJ"))
@@ -239,7 +256,9 @@ def romanize(
             return ""
         line = look_up(hanzi)
     else:
-        line = tailo(translate(hanzi, "POJ"))
+        line = "" if careful else look_up(hanzi)
+        if not usable(line):
+            line = tailo(translate(hanzi, "POJ"))
     return line if usable(line) else ""
 
 
@@ -274,7 +293,9 @@ class Taiwanese:
             0
         ]
         mx.eval(self._clip)
+        # Once each way, so that the first real line is not the slow one.
         self.read(self.translate("你好！"))
+        self.read(self.translate("你好！", careful=False), steps=8)
 
     @staticmethod
     def _trim(audio: Audio, middle: int, end: int) -> Audio:
@@ -303,11 +324,11 @@ class Taiwanese:
                 break
         return written.strip().split("\n")[0].split("[/")[0].strip()
 
-    def translate(self, text: str) -> str:
+    def translate(self, text: str, careful: bool = True) -> str:
         """Turn a Mandarin line into Tâi-lô; empty if it did not work."""
-        return romanize(spell_numbers(text), self._translated)
+        return romanize(spell_numbers(text), self._translated, careful=careful)
 
-    def read(self, line: str) -> Audio:
+    def read(self, line: str, steps: int = FULL_STEPS) -> Audio:
         """Say a line of Tâi-lô. The whole line is made before any of it plays."""
         # Model.generate() cannot leave the clip's denoising off, as this voice
         # needs, and makes lines too short. So this runs its inner steps, which
@@ -326,7 +347,7 @@ class Taiwanese:
             cond_input_ids=inputs["input_ids"],
             cond_audio_mask=inputs["audio_mask"],
             T=length,
-            num_steps=STEPS,
+            num_steps=steps,
         )
         audio = np.array(voice.audio_tokenizer.decode(codes).astype(mx.float32))
         audio = self._trim(audio.reshape(-1), middle=500, end=100) * self._gain

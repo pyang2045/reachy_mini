@@ -126,3 +126,28 @@ def test_numbers_are_read_as_one_word(number, said):
 
 def test_rare_spellings_are_understood():
     assert taiwanese.tailo("hō· hoaᴺ") == "hōo huann"
+
+
+def test_a_line_takes_only_the_time_there_is(monkeypatch):
+    assert taiwanese.pace(-1.0) == (8, False)
+    assert taiwanese.pace(3.0) == (16, False)
+    assert taiwanese.pace(6.0) == (32, True)
+    monkeypatch.setattr(taiwanese, "QUICK", False)
+    assert taiwanese.pace(-1.0) == (32, True)
+
+
+def test_a_quick_line_skips_the_second_translation_when_it_can():
+    calls = []
+
+    def translate(text, script):
+        calls.append(script)
+        return "免煩惱" if script == "HAN" else "Bián hoân-ló"
+
+    def quick(reading):
+        calls.clear()
+        return taiwanese.romanize("別擔心", translate, lambda _: reading, careful=False)
+
+    assert quick("Bián huân-ló") == "Bián huân-ló"
+    assert calls == ["HAN"]
+    assert quick("Bián 煩惱") == "Bián huân-ló"  # the dictionary lacks a word
+    assert calls == ["HAN", "POJ"]

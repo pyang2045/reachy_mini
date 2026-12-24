@@ -118,7 +118,7 @@ class FakeModels:
         self.lessons += 1
         self.taiwanese_ready = True
 
-    def speak_taiwanese(self, text, emotion):
+    def speak_taiwanese(self, text, emotion, ahead):
         yield np.zeros(0, dtype=np.float32)
         self.taiwanese_spoken.append(text)
         yield np.zeros(2400, dtype=np.float32)
@@ -652,7 +652,8 @@ def test_a_plain_question_about_the_view_goes_straight_to_the_picture(make_chat)
 
 
 @pytest.fixture
-def in_taiwanese(monkeypatch):
+def in_taiwanese(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "PATH", tmp_path / "pet.json")
     monkeypatch.setattr("voice_chat.taiwanese.installed", lambda: True)
 
 
@@ -706,3 +707,13 @@ def test_a_taiwanese_voice_that_will_not_load_leaves_mandarin(make_chat, in_taiw
     assert "出了一點問題" in models.spoken[-1][1]
     ask(chat, media, models, "你好")
     assert models.taiwanese_spoken == []
+
+
+def test_once_used_taiwanese_loads_at_startup(make_chat, in_taiwanese):
+    assert make_chat()[2].lessons == 0
+    settings.save("taiwanese", True)
+    chat, media, models = make_chat()
+    assert models.lessons == 1
+    start_quietly(chat)
+    ask(chat, media, models, "跟我說台語")
+    assert not any("等我一下" in text for _, text in models.spoken)
