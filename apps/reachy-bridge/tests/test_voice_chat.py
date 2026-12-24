@@ -298,3 +298,30 @@ def test_a_chat_counts_as_going_on_through_short_silences():
     assert chat.in_conversation
     now[0] = 200.0
     assert not chat.in_conversation
+
+
+@pytest.mark.parametrize("still_looking", [True, False])
+def test_someone_who_was_there_before_the_voice_loaded_is_heard(still_looking):
+    loaded = threading.Event()
+    models = FakeModels()
+
+    def load():
+        loaded.wait(5)
+        return models
+
+    robot = Robot()
+    robot.media = FakeMedia()
+    chat = VoiceChat(robot, FakeMixer(), Mood(), lambda: None, load, FakeDetector)
+    chat.start()
+    chat.start_session()  # reported once, while the models are still loading
+    if not still_looking:
+        chat.pause_session()
+    loaded.set()
+    wait_for(lambda: chat._listener is not None)
+
+    if still_looking:
+        wait_for(lambda: models.spoken)  # the greeting
+    else:
+        time.sleep(0.1)
+        assert not chat.session_active
+    chat.shutdown()

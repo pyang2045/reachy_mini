@@ -65,6 +65,7 @@ class VoiceChat:
         self._listener: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._listening = threading.Event()
+        self._waiting = False  # someone is looking, but the models still load
         self._leaving = False  # nobody is looking, but the pet is mid-reply
         self._audio_lock = threading.Lock()
         self._audio_open = False
@@ -105,6 +106,8 @@ class VoiceChat:
         )
         self._listener.start()
         logger.info("Voice chat ready")
+        if self._waiting:
+            self.start_session()
 
     def shutdown(self) -> None:
         """Stop everything for good."""
@@ -119,7 +122,12 @@ class VoiceChat:
     def start_session(self) -> None:
         """Start listening (called on gaze lock)."""
         self._leaving = False
-        if self._listening.is_set() or self._models is None:
+        # Remembered, because the gaze lock is reported only once.
+        self._waiting = True
+        if self._models is None:
+            return
+        self._waiting = False
+        if self._listening.is_set():
             return
         logger.info("Voice chat: listening")
         now = self._clock()
@@ -130,11 +138,13 @@ class VoiceChat:
 
     def pause_session(self) -> None:
         """Stop listening once the pet finishes its sentence (gaze unlock)."""
+        self._waiting = False
         if self._listening.is_set():
             self._leaving = True
 
     def stop_session(self) -> None:
         """Stop listening and talking right away."""
+        self._waiting = False
         self._listening.clear()
         self._leaving = False
         self.interrupt()
