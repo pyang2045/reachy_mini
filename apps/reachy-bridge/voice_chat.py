@@ -119,10 +119,9 @@ class VoiceChat:
             self._mini.media.stop_recording()  # the startup check opened it
             return
         self._models = models
-        self._listener = threading.Thread(
-            target=self._listen, args=(detector,), daemon=True
-        )
-        self._listener.start()
+        listener = threading.Thread(target=self._listen, args=(detector,), daemon=True)
+        listener.start()
+        self._listener = listener
         logger.info("Voice chat ready")
         if not self._off:
             self._open()

@@ -8,7 +8,11 @@ It does not touch the robot.
 """
 
 import argparse
+import logging
+import sys
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -96,6 +100,90 @@ def check_lookups(models: pet_models.LocalModels) -> None:
     print(f"\n  Right about looking up: {right} of {len(LOOKUPS)}")
 
 
+class _LiveRobot:
+    """A robot whose open microphone delivers sound in real time."""
+
+    CHUNK = SAMPLE_RATE // 100
+
+    def __init__(self) -> None:
+        self.media = self.audio = self
+        self._say = np.zeros(0, dtype=np.float32)
+        self._next = time.monotonic()
+        self._noise = np.random.default_rng(0)
+
+    def talk(self, audio: Audio) -> None:
+        self._say = audio
+
+    @property
+    def talking(self) -> bool:
+        return len(self._say) > 0
+
+    def get_audio_sample(self) -> Audio:
+        # A slow reader gets the backlog at once, as from the real microphone.
+        self._next += self.CHUNK / SAMPLE_RATE
+        time.sleep(max(0.0, self._next - time.monotonic()))
+        said, self._say = self._say[: self.CHUNK], self._say[self.CHUNK :]
+        chunk = self._noise.normal(0, 1e-4, self.CHUNK).astype(np.float32)
+        chunk[: len(said)] += said
+        return np.stack([chunk, chunk], axis=1)
+
+    def get_output_audio_samplerate(self) -> int:
+        return SAMPLE_RATE
+
+    def get_output_channels(self) -> int:
+        return 2
+
+    def start_playing(self) -> None:
+        pass
+
+    def stop_recording(self) -> None:
+        pass
+
+    def clear_player(self) -> None:
+        pass
+
+    def push_audio_sample(self, samples: Audio) -> None:
+        pass
+
+
+def check_conversation() -> bool:
+    """Hold a real conversation in real time, with only the robot made up."""
+    from voice_chat import VoiceChat
+
+    from .mood import Mood
+    from .motion import MotionMixer
+
+    def wait(done: Callable[[], bool], seconds: float) -> bool:
+        deadline = time.monotonic() + seconds
+        while not done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return done()
+
+    robot = _LiveRobot()
+    chat = VoiceChat(robot, MotionMixer(robot), Mood(), lambda: None)
+    chat.start()
+    if not wait(lambda: chat.ready or chat.error is not None, 120) or chat.error:
+        print(f"No voice: {chat.error}")
+        return False
+
+    answered = wait(lambda: chat.turn_count == 1 and not chat.busy, 20)
+    print(f"  Greeting by itself: {'yes' if answered else 'NO'}")
+    for i, question in enumerate(QUESTIONS):
+        voice = chat._submit(partial(_voice, chat._models, question, "calm")).result()
+        before = chat.turn_count
+        if i == 1:
+            chat.notice(False)  # the camera has lost the face
+        robot.talk(scipy.signal.resample_poly(voice, 2, 3).astype(np.float32))
+        wait(lambda: not robot.talking, 15)
+        heard = wait(lambda: chat.turn_count > before and not chat.busy, 25)
+        answered = answered and heard
+        result = f"answered after {chat.last_reply_ms} ms" if heard else "NO ANSWER"
+        print(f"  {question}  {result}")
+    chat.shutdown()
+    print("Conversation works" if answered else "Conversation FAILED")
+    return answered
+
+
 def _voice(models: pet_models.LocalModels, text: str, emotion: str) -> Audio:
     return np.concatenate(list(models.speak(text, emotion)))
 
@@ -107,7 +195,13 @@ def main() -> None:
     parser.add_argument(
         "--lookups", action="store_true", help="only check weather and web search"
     )
+    parser.add_argument(
+        "--conversation", action="store_true", help="only hold a live conversation"
+    )
     args = parser.parse_args()
+    if args.conversation:
+        logging.basicConfig(level="INFO", format="%(asctime)s %(message)s")
+        sys.exit(0 if check_conversation() else 1)
 
     began = time.perf_counter()
     models = pet_models.LocalModels()

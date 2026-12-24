@@ -449,3 +449,8 @@ def test_a_microphone_that_never_pauses_is_still_heard(make_chat):
     media.hear(0.5, 1.0)
     media.hear(0.5, 0.0)
     wait_for(lambda: chat.turn_count == 1)
+
+    chat.notice(False)  # the camera lost the face
+    media.hear(0.5, 1.0)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 2)
