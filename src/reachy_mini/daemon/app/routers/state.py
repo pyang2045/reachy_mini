@@ -6,14 +6,18 @@ This exposes:
 """
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
 from ....daemon.backend.abstract import Backend
+from ....io.protocol import ImuData
 from ..dependencies import get_backend, ws_get_backend
 from ..models import AnyPose, DoAInfo, FullState, as_any_pose
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/state")
 
@@ -61,14 +65,24 @@ async def get_doa(
     """Get the Direction of Arrival from the microphone array.
 
     Returns the angle in radians (0=left, π/2=front, π=right) and speech detection status.
-    Returns None if the audio device is not available.
+    Returns None if the audio device is not available or no reading has
+    landed yet (the first one lands within ~100 ms of the first request).
     """
-    if not backend.audio:
-        return None
-    result = backend.audio.get_DoA()
-    if result is None:
-        return None
-    return DoAInfo(angle=result[0], speech_detected=result[1])
+    return backend.read_doa()
+
+
+@router.get("/imu")
+async def get_imu(
+    backend: Backend = Depends(get_backend),
+) -> ImuData | None:
+    """Get the latest IMU reading (accelerometer, gyroscope, quaternion, temperature).
+
+    Accelerations are in m/s², angular rates in rad/s, the quaternion is
+    w-first and the temperature in °C.
+    Returns None on versions without an IMU (Lite, simulation) or when the
+    cached reading has gone stale.
+    """
+    return backend.get_imu_data()
 
 
 @router.get("/full")
@@ -84,6 +98,7 @@ async def get_full_state(
     with_target_antenna_positions: bool = False,
     with_passive_joints: bool = False,
     with_doa: bool = False,
+    with_imu: bool = False,
     use_pose_matrix: bool = False,
     backend: Backend = Depends(get_backend),
 ) -> FullState:
@@ -98,8 +113,9 @@ async def get_full_state(
         result["head_pose"] = as_any_pose(pose, use_pose_matrix)
     if with_target_head_pose:
         target_pose = backend.target_head_pose
-        assert target_pose is not None
-        result["target_head_pose"] = as_any_pose(target_pose, use_pose_matrix)
+        result["target_head_pose"] = (
+            None if target_pose is None else as_any_pose(target_pose, use_pose_matrix)
+        )
     if with_head_joints:
         result["head_joints"] = backend.get_present_head_joint_positions()
     if with_target_head_joints:
@@ -118,10 +134,10 @@ async def get_full_state(
             result["passive_joints"] = list(joints.values())
         else:
             result["passive_joints"] = None
-    if with_doa and backend.audio:
-        doa_result = backend.audio.get_DoA()
-        if doa_result:
-            result["doa"] = DoAInfo(angle=doa_result[0], speech_detected=doa_result[1])
+    if with_doa:
+        result["doa"] = backend.read_doa()
+    if with_imu:
+        result["imu"] = backend.get_imu_data()
 
     result["timestamp"] = datetime.now(timezone.utc)
     return FullState.model_validate(result)
@@ -141,6 +157,7 @@ async def ws_full_state(
     with_target_antenna_positions: bool = False,
     with_passive_joints: bool = False,
     with_doa: bool = False,
+    with_imu: bool = False,
     use_pose_matrix: bool = False,
     backend: Backend = Depends(ws_get_backend),
 ) -> None:
@@ -148,8 +165,9 @@ async def ws_full_state(
     await websocket.accept()
     period = 1.0 / frequency
 
-    try:
-        while True:
+    last_err: str | None = None
+    while backend.ready.is_set():
+        try:
             full_state = await get_full_state(
                 with_head_pose=with_head_pose,
                 with_target_head_pose=with_target_head_pose,
@@ -161,10 +179,19 @@ async def ws_full_state(
                 with_target_antenna_positions=with_target_antenna_positions,
                 with_passive_joints=with_passive_joints,
                 with_doa=with_doa,
+                with_imu=with_imu,
                 use_pose_matrix=use_pose_matrix,
                 backend=backend,
             )
             await websocket.send_text(full_state.model_dump_json())
-            await asyncio.sleep(period)
-    except WebSocketDisconnect:
-        pass
+            last_err = None
+        except WebSocketDisconnect:
+            break
+        except Exception as e:
+            # transient backend read (e.g. motor comms): skip frame, keep stream
+            # alive; dedup so a persistent fault doesn't spam at stream frequency
+            msg = str(e)
+            if msg != last_err:
+                logger.warning(f"Skipping full-state frame: {msg}")
+                last_err = msg
+        await asyncio.sleep(period)

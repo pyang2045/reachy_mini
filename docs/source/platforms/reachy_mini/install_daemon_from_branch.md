@@ -5,8 +5,6 @@
 >
 > This guide explains how to install the Reachy Mini daemon from a specific GitHub branch before it is officially released. Use this for testing new features or bug fixes.
 
-> [!TIP]
-> Starting from v1.3.0, you can install a branch directly from _Settings → Reachy Mini Update_ in the web dashboard.
 
 ## Prerequisites
 
@@ -18,7 +16,7 @@
 > [!NOTE]
 > This option is intended for active development and fast debugging cycles. It allows you to safely test changes without affecting the system-wide installation.
 >
-> ⚠️ Avoid installing dashboard apps with this option—any changes made to the local `reachy_mini` version won’t be propagated correctly.
+> ⚠️ Avoid installing apps with this option as any changes made to the local `reachy_mini` version won’t be propagated correctly.
 
 ### Steps:
 
@@ -38,7 +36,7 @@
    ```bash
    uv venv --python /venvs/mini_daemon/bin/python .venv
    source .venv/bin/activate
-   uv sync --extra gstreamer --extra wireless-version
+   uv sync --extra wireless-version
    ```
 
 4. **Stop the system daemon service:**
@@ -59,7 +57,7 @@ Now you can modify the code in `~/reachy_mini` and test your changes without aff
 ## Option B: System-Wide Custom Installation
 
 > [!NOTE]
-> This option installs a branch build of reachy-mini as the system-wide daemon. It's better suited for thorough, end-to-end testing and supports seamless app installation from the dashboard.
+> This option installs a branch build of reachy-mini as the system-wide daemon. It's better suited for thorough, end-to-end testing and supports seamless app installation from Reachy Mini Control.
 
 ### Steps:
 
@@ -77,7 +75,7 @@ Now you can modify the code in `~/reachy_mini` and test your changes without aff
 3. **Install the specific branch:**
    ```bash
    pip install --no-cache-dir --force-reinstall \
-     "reachy_mini[gstreamer,wireless-version] @ git+https://github.com/pollen-robotics/reachy_mini.git@<branch-name>"
+     "reachy_mini[wireless-version] @ git+https://github.com/pollen-robotics/reachy_mini.git@<branch-name>"
    ```
    Replace `<branch-name>` with the branch you want to test (e.g., `develop`, `feature/my-feature`, `bugfix/issue-123`).
 

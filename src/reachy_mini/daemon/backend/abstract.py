@@ -9,43 +9,78 @@ each type of backend.
 """
 
 import asyncio
-import json
+import contextlib
+import contextvars
 import logging
+import math
 import threading
 import time
 import typing
 from abc import abstractmethod
-from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, Callable, Dict, Optional
+from typing import Annotated, Any, Callable, Dict, Iterator, Optional
 
 import numpy as np
-import zenoh
 from numpy.typing import NDArray
-from scipy.spatial.transform import Rotation as R
+
+from reachy_mini.io.protocol import (
+    MOVE_BUSY_ERROR,
+    DoaSnapshot,
+    FaceTarget,
+    ImuDataMsg,
+    MockupSimBackendStatus,
+    MotorControlMode,
+    MoveBusyError,
+    MujocoBackendStatus,
+    PoseFrame,
+    RecordedDataMsg,
+    RobotBackendStatus,
+    StateSnapshot,
+)
+from reachy_mini.io.publisher import Publisher
+from reachy_mini.utils.rotation import Rotation as R
 
 if typing.TYPE_CHECKING:
-    from reachy_mini.daemon.backend.mockup_sim.backend import MockupSimBackendStatus
-    from reachy_mini.daemon.backend.mujoco.backend import MujocoBackendStatus
-    from reachy_mini.daemon.backend.robot.backend import RobotBackendStatus
     from reachy_mini.kinematics import AnyKinematics
-from reachy_mini.media.media_manager import MediaBackend, MediaManager
+# MediaManager no longer used here — play_sound delegated to GstMediaServer
+from reachy_mini.media.audio_doa import AudioDoA
 from reachy_mini.motion.goto import GotoMove
 from reachy_mini.motion.move import Move
-from reachy_mini.utils.constants import MODELS_ROOT_PATH, URDF_ROOT_PATH
+from reachy_mini.utils import create_head_pose
+from reachy_mini.utils.constants import URDF_ROOT_PATH
 from reachy_mini.utils.interpolation import (
     InterpolationTechnique,
+    compose_world_offset,
     distance_between_poses,
+    linear_pose_interpolation,
     time_trajectory,
 )
+from reachy_mini.vision.face_tracking import FaceTracker
+
+# Set while a play_move runs, so a nested play_move (the initial goto) can tell
+# itself apart from a sibling task re-entering the RLock on the same loop.
+_IN_MOVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "reachy_mini_in_move", default=False
+)
+
+# Same wording as the Rust daemon.
+NO_SUCH_SOUND = "no such sound: not uploaded, not a file, not an asset"
 
 
-class MotorControlMode(str, Enum):
-    """Enum for motor control modes."""
+class _PlaybackCancelToken:
+    """Per-run cancellation handle for ``Backend.play_move``.
 
-    Enabled = "enabled"  # Torque ON and controlled in position
-    Disabled = "disabled"  # Torque OFF
-    GravityCompensation = "gravity_compensation"  # Torque ON and controlled in current to compensate for gravity
+    Created by ``_async_play_uploaded_move`` and stored on the backend
+    under ``_active_move_token`` while the run is live. ``cancel_move``
+    only flips the token whose ``upload_id`` matches the incoming
+    command, so two back-to-back plays can't cross-cancel each other.
+    """
+
+    __slots__ = ("upload_id", "cancelled")
+
+    def __init__(self, upload_id: str) -> None:
+        self.upload_id = upload_id
+        self.cancelled = False
 
 
 class Backend:
@@ -64,6 +99,22 @@ class Backend:
         self.logger.setLevel(log_level)
 
         self.use_audio = use_audio
+
+        self.doa = AudioDoA() if use_audio else None
+        # Cache for the latest DoA reading, refreshed by a demand-driven
+        # poller thread (see `_doa_poll_loop` for the rationale and the
+        # locking rules).
+        self._doa_lock = threading.Lock()
+        # Serializes every daemon-side ReSpeaker USB conversation (DoA reads
+        # and audio-config commands): `ReSpeaker.read()` is a multi-step
+        # conversation on a non-thread-safe pyusb device, so two of them must
+        # never interleave.
+        self._doa_usb_lock = threading.Lock()
+        self._last_doa: tuple[float, bool] | None = None
+        # Monotonic time of the last cache consumer; keeps the poller alive.
+        self._doa_demand_ts: float = 0.0
+        self._doa_stop = threading.Event()
+        self._doa_thread: threading.Thread | None = None
 
         self.should_stop = threading.Event()
         self.ready = threading.Event()
@@ -93,17 +144,13 @@ class Backend:
             self.head_kinematics: AnyKinematics = PlacoKinematics(
                 URDF_ROOT_PATH, check_collision=self.check_collision
             )
-        elif self.kinematics_engine == "NN":
-            from reachy_mini.kinematics import NNKinematics
-
-            self.head_kinematics = NNKinematics(MODELS_ROOT_PATH)
         elif self.kinematics_engine == "AnalyticalKinematics":
             from reachy_mini.kinematics import AnalyticalKinematics
 
             self.head_kinematics = AnalyticalKinematics()
         else:
             raise ValueError(
-                f"Unknown kinematics engine: {self.kinematics_engine}. Use 'Placo', 'NN' or 'AnalyticalKinematics'."
+                f"Unknown kinematics engine: {self.kinematics_engine}. Use 'Placo' or 'AnalyticalKinematics'."
             )
 
         self.current_head_pose: Annotated[NDArray[np.float64], (4, 4)] | None = (
@@ -129,21 +176,14 @@ class Backend:
             Annotated[NDArray[np.float64], (2,)] | None
         ) = None  # [0, 1]
 
-        self.joint_positions_publisher: zenoh.Publisher | None = None
-        self.pose_publisher: zenoh.Publisher | None = None
-        self.recording_publisher: zenoh.Publisher | None = None
-        self.imu_publisher: zenoh.Publisher | None = None
+        self.joint_positions_publisher: Publisher | None = None
+        self.pose_publisher: Publisher | None = None
+        self.recording_publisher: Publisher | None = None
+        self.imu_publisher: Publisher | None = None
         self.error: str | None = None  # To store any error that occurs during execution
         self.is_recording = False  # Flag to indicate if recording is active
         self.recorded_data: list[dict[str, Any]] = []  # List to store recorded data
 
-        # variables to store the last computed head joint positions and pose
-        self._last_target_body_yaw: float | None = (
-            None  # Last body yaw used in IK computations
-        )
-        self._last_target_head_pose: Annotated[NDArray[np.float64], (4, 4)] | None = (
-            None  # Last head pose used in IK computations
-        )
         self.target_head_joint_current: Annotated[NDArray[np.float64], (7,)] | None = (
             None  # Placeholder for head joint torque
         )
@@ -151,37 +191,78 @@ class Backend:
 
         self.is_shutting_down = False
 
-        # Tolerance for kinematics computations
-        # For Forward kinematics (around 0.25deg)
-        # - FK is calculated at each timestep and is susceptible to noise
-        self._fk_kin_tolerance = 1e-3  # rads
-        # For Inverse kinematics (around 0.5mm and 0.1 degrees)
-        # - IK is calculated only when the head pose is set by the user
-        self._ik_kin_tolerance = {
-            "rad": 2e-3,  # rads
-            "m": 0.5e-3,  # m
-        }
-
         # Recording lock to guard buffer swaps and appends
         self._rec_lock = threading.Lock()
 
-        self.audio: Optional[MediaManager] = None
-        if self.use_audio:
-            self.logger.debug("Initializing daemon audio backend.")
-            self.audio = MediaManager(
-                backend=MediaBackend.GSTREAMER_NO_VIDEO, log_level=log_level
-            )
+        # Monotonic time of the last IK error logged by the control loop.
+        self._last_ik_error_log = float("-inf")
+
+        # Reference to the media server for play_sound delegation.
+        # Set via CommandServer.setup_media_server().
+        self._media_server: Optional[Any] = None
 
         # Guard to ensure only one play_move/goto is executed at a time (goto itself uses play_move, so we need an RLock)
         self._play_move_lock = threading.RLock()
         self._active_move_depth = (
             0  # Tracks nested acquisitions within the owning thread
         )
+        # Global "stop now" flag flipped by ``StopMoveCmd`` and polled by
+        # every ``play_move`` loop (nested gotos included), regardless of
+        # who started the move. Cleared when a new top-level move starts,
+        # so a stale stop can't kill the next run.
+        self._stop_move_requested = False
 
-        # WebRTC support
-        self._send_message_to_webrtc: Optional[Callable[[Optional[str], str], None]] = (
-            None
+        # Per-run cancellation handle for the active play_uploaded_move.
+        # Set by ``_async_play_uploaded_move`` before each play, cleared
+        # in its finally. ``CancelMoveCmd`` only flips this token if its
+        # upload_id matches — see _PlaybackCancelToken.
+        # Mutated under ``_play_move_lock`` to close the race where a
+        # cancel arrives between the play task being scheduled and the
+        # token being installed.
+        self._active_move_token: Optional[_PlaybackCancelToken] = None
+
+        # Head wobbler speech offsets (x_m, y_m, z_m, roll_rad, pitch_rad, yaw_rad)
+        self._speech_offsets: tuple[float, float, float, float, float, float] = (
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
         )
+        self._tracking_enabled = False
+        self._tracking_requested_weight = 1.0
+        self._tracking_weight = 0.0
+        # Aim servo: each control tick moves the aim angles by
+        # clip(p * error, +/-max_step) toward the latest absolute target angles
+        # published by the detector thread. p is main's former easing constant;
+        # max_step is a per-tick velocity limit (~90 deg/s at 50 Hz).
+        self._tracking_p = 0.15
+        self._tracking_max_step_rad = float(np.radians(1.8))
+        self._tracking_lost_timeout = 2.0
+        self._tracking_aim: Annotated[NDArray[np.float64], (4, 4)] | None = None
+        self._tracking_aim_rpy: tuple[float, float, float] | None = None
+        self._tracking_target_rpy: tuple[float, float, float] | None = None
+        self._tracking_seq = 0
+        # time.monotonic() at which the joints behind current_head_pose were
+        # read, when the backend knows it (None: treat the pose as read now).
+        self._present_head_pose_time: float | None = None
+        self._last_face_seen: float | None = None
+        self._tracker: FaceTracker | None = None
+        self._tracking_lock = threading.Lock()
+        self._face_target = FaceTarget()
+
+        # Monotonic sequence number stamped on every pushed pose frame so the
+        # client can drop out-of-order/stale frames that arrive on the
+        # unordered `pose` data channel (see `build_state_json`). Bumped only
+        # from the media server's GLib thread (single writer), so a plain int
+        # is safe.
+        self._pose_seq = 0
+
+        # Synchronous callback fired once every time wake_up() completes. Wired
+        # in by `Daemon` to auto-start a configured startup app after the robot
+        # wakes (however the wake was triggered: on-start, button, or REST).
+        self._on_wake_up_callback: Optional[Callable[[], None]] = None
 
     # Life cycle methods
     def wrapped_run(self) -> None:
@@ -204,15 +285,28 @@ class Backend:
         """Close the backend and release resources.
 
         Subclasses should override this method to add their own cleanup logic,
-        and call super().close() at the end to ensure audio resources are released.
+        and call super().close() at the end.
 
-        Note: This base implementation handles common cleanup (audio).
+        Note: This base implementation handles common cleanup.
         Subclasses must still implement their own cleanup for backend-specific resources.
         """
-        self.logger.debug("Backend.close() - cleaning up audio resources")
-        if self.audio is not None:
-            self.audio.close()
-            self.audio = None
+        self.logger.debug("Backend.close() - cleaning up resources")
+        # Stop the DoA poller and release the ReSpeaker USB handle.
+        self._doa_stop.set()
+        if self._doa_thread is not None:
+            self._doa_thread.join(timeout=self.DOA_CLOSE_JOIN_TIMEOUT_S)
+            self._doa_thread = None
+        # `join(timeout=...)` can return with a wedged USB read still in
+        # flight, so only the lock proves the poller isn't mid-`ctrl_transfer`
+        # when the device is disposed.
+        with self._doa_usb_lock:
+            if self.doa is not None:
+                try:
+                    self.doa.close()
+                except Exception:  # noqa: BLE001 - best-effort teardown
+                    self.logger.debug("DoA close failed", exc_info=True)
+                self.doa = None
+        self._media_server = None
 
     @property
     def is_move_running(self) -> bool:
@@ -220,8 +314,12 @@ class Backend:
         return self._active_move_depth > 0
 
     def _try_start_move(self) -> bool:
-        """Attempt to acquire the move guard, returning False if another client already owns it."""
+        """Attempt to acquire the move guard, returning False if another move already owns it."""
         if not self._play_move_lock.acquire(blocking=False):
+            return False
+        if self._active_move_depth > 0 and not _IN_MOVE.get():
+            # Same thread, but a sibling task rather than a nested call.
+            self._play_move_lock.release()
             return False
         self._active_move_depth += 1
         return True
@@ -231,6 +329,55 @@ class Backend:
         if self._active_move_depth > 0:
             self._active_move_depth -= 1
         self._play_move_lock.release()
+
+    def _enter_move(self) -> contextvars.Token[bool]:
+        """Take the move guard (nesting if already inside a move), or raise MoveBusyError."""
+        if not self._try_start_move():
+            self.logger.warning("Rejecting move request: another move is running.")
+            raise MoveBusyError(MOVE_BUSY_ERROR)
+        if self._active_move_depth == 1:
+            # New top-level move: clear any stop request left over from a
+            # previous run so a stale stop_move can't kill this one. Nested
+            # moves keep the flag so one stop interrupts the whole stack.
+            self._stop_move_requested = False
+        return _IN_MOVE.set(True)
+
+    def _exit_move(self, in_move: contextvars.Token[bool]) -> None:
+        """Release the guard taken by _enter_move()."""
+        _IN_MOVE.reset(in_move)
+        self._end_move()
+
+    @contextlib.contextmanager
+    def _move_guard(self) -> Iterator[None]:
+        """Hold the move guard over a multi-goto sequence.
+
+        Without it a client move can slip in between the gotos and the next
+        one fails, aborting the sequence halfway.
+        """
+        in_move = self._enter_move()
+        try:
+            yield
+        finally:
+            self._exit_move(in_move)
+
+    async def stop_running_move(self, timeout: float = 1.0) -> None:
+        """Stop a move left running by another session, waiting up to ``timeout``."""
+        # A move can outlive the session that started it (an uploaded dance
+        # keeps playing after a Wi-Fi drop, a stopped app's goto). Our own
+        # enclosing move is not one.
+        if not self.is_move_running or _IN_MOVE.get():
+            return
+        self._stop_move_requested = True
+        token = self._active_move_token
+        if token is not None:
+            token.cancelled = True
+        deadline = time.monotonic() + timeout
+        while self.is_move_running and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        if self.is_move_running:
+            self.logger.warning(
+                f"Move still running {timeout:g} s after a stop request"
+            )
 
     def get_status(
         self,
@@ -244,7 +391,7 @@ class Backend:
         )
 
     # Present/Target joint positions
-    def set_joint_positions_publisher(self, publisher: zenoh.Publisher) -> None:
+    def set_joint_positions_publisher(self, publisher: Publisher) -> None:
         """Set the publisher for joint positions.
 
         Args:
@@ -253,7 +400,7 @@ class Backend:
         """
         self.joint_positions_publisher = publisher
 
-    def set_pose_publisher(self, publisher: zenoh.Publisher) -> None:
+    def set_pose_publisher(self, publisher: Publisher) -> None:
         """Set the publisher for head pose.
 
         Args:
@@ -262,7 +409,7 @@ class Backend:
         """
         self.pose_publisher = publisher
 
-    def set_imu_publisher(self, publisher: zenoh.Publisher) -> None:
+    def set_imu_publisher(self, publisher: Publisher) -> None:
         """Set the publisher for IMU data.
 
         Args:
@@ -270,6 +417,17 @@ class Backend:
 
         """
         self.imu_publisher = publisher
+
+    def get_imu_data(self) -> ImuDataMsg | None:
+        """Latest IMU reading; None on backends without an IMU."""
+        return None
+
+    def _log_ik_error(self, e: ValueError) -> None:
+        """Log an IK error from the control loop, at most once every 0.5 s."""
+        now = time.monotonic()
+        if now - self._last_ik_error_log >= 0.5:
+            self._last_ik_error_log = now
+            self.logger.warning(f"IK error: {e}")
 
     def update_target_head_joints_from_ik(
         self,
@@ -293,14 +451,29 @@ class Backend:
         if body_yaw is None:
             body_yaw = self.target_body_yaw if self.target_body_yaw is not None else 0.0
 
+        aim = self._tracking_aim
+        if aim is not None and self._tracking_weight > 0.0:
+            weight = min(max(self._tracking_weight, 0.0), 1.0)
+            pose = linear_pose_interpolation(pose, aim, weight)
+
+        # Compose speech wobbler offsets (if any) before IK
+        if any(o != 0.0 for o in self._speech_offsets):
+            x_m, y_m, z_m, roll_r, pitch_r, yaw_r = self._speech_offsets
+            offset_pose = create_head_pose(
+                x=x_m,
+                y=y_m,
+                z=z_m,
+                roll=roll_r,
+                pitch=pitch_r,
+                yaw=yaw_r,
+                degrees=False,
+            )
+            pose = compose_world_offset(pose, offset_pose)
+
         # Compute the inverse kinematics to get the head joint positions
         joints = self.head_kinematics.ik(pose, body_yaw=body_yaw)
         if joints is None or np.any(np.isnan(joints)):
             raise ValueError("WARNING: Collision detected or head pose not achievable!")
-
-        # update the target head pose and body yaw
-        self._last_target_head_pose = pose
-        self._last_target_body_yaw = body_yaw
 
         self.target_head_joint_positions = joints
 
@@ -315,6 +488,8 @@ class Backend:
 
         """
         self.target_head_pose = pose
+        if self._tracking_aim is not None and self._tracking_weight >= 1.0:
+            return
         self.ik_required = True
 
     def set_target_body_yaw(self, body_yaw: float) -> None:
@@ -326,8 +501,13 @@ class Backend:
             body_yaw (float): The yaw angle of the body
 
         """
+        if (
+            self.target_body_yaw is not None
+            and abs(self.target_body_yaw - body_yaw) <= 1e-9
+        ):
+            return
         self.target_body_yaw = body_yaw
-        self.ik_required = True  # Do we need that here?
+        self.ik_required = True
 
     def set_target_head_joint_positions(
         self, positions: Annotated[NDArray[np.float64], (7,)] | None
@@ -370,6 +550,162 @@ class Backend:
         """
         self.target_antenna_joint_positions = positions
 
+    def set_speech_offsets(
+        self,
+        offsets: tuple[float, float, float, float, float, float],
+    ) -> None:
+        """Set head wobbler speech offsets, composed with target pose before IK.
+
+        Args:
+            offsets: ``(x_m, y_m, z_m, roll_rad, pitch_rad, yaw_rad)`` in
+                world frame.  Zero tuple disables the offset.
+
+        """
+        self._speech_offsets = offsets
+        self.ik_required = True
+
+    def enable_head_tracking(self, weight: float = 1.0) -> bool:
+        """Enable head tracking; ``weight`` 0 pauses the worker without stopping it."""
+        with self._tracking_lock:
+            self._tracking_requested_weight = min(max(float(weight), 0.0), 1.0)
+            if self._media_server is None:
+                self.logger.warning("Cannot enable head tracking: no camera available")
+                return False
+            if self._tracking_requested_weight > 0.0:
+                if self._tracker is None:
+                    self._tracker = FaceTracker(
+                        self._media_server.pop_camera_frame_timestamp
+                    )
+                self._tracker.start(self._media_server.camera_specs)
+                self._tracker.set_active(True)
+            else:
+                if self._tracker is not None:
+                    self._tracker.set_active(False)
+                self.clear_tracking_aim()
+            self._tracking_enabled = True
+        return True
+
+    def disable_head_tracking(self) -> None:
+        """Disable daemon-side visual head tracking, stopping the detector thread."""
+        with self._tracking_lock:
+            self._tracking_enabled = False
+            tracker = self._tracker
+            self._tracker = None
+            self.clear_tracking_aim()
+        if tracker is not None:
+            tracker.stop()
+
+    def clear_tracking_aim(self) -> None:
+        """Clear the tracking aim, latched target, and latest detected face."""
+        self._tracking_aim = None
+        self._tracking_aim_rpy = None
+        self._tracking_target_rpy = None
+        self._tracking_seq = 0
+        self._tracking_weight = 0.0
+        self._last_face_seen = None
+        self._face_target = FaceTarget()
+        self.ik_required = True
+
+    @staticmethod
+    def _pose_rpy(
+        pose: Annotated[NDArray[np.float64], (4, 4)],
+    ) -> tuple[float, float, float]:
+        """Extract (roll, pitch, yaw), extrinsic x-y-z radians, from a pose."""
+        roll, pitch, yaw = R.from_matrix(pose[:3, :3]).as_euler("xyz")
+        return (float(roll), float(pitch), float(yaw))
+
+    def step_head_tracking(self) -> None:
+        """Servo the aim one bounded step toward the latest target angles.
+
+        The detector thread publishes the absolute head orientation that looks
+        at the face. Each tick converts the latest one to angles, adds the gaze
+        trim and moves the aim by ``clip(p * error, +/-max_step)``: the same
+        small cost whatever the detection rate. Re-applying a stale absolute
+        target converges and stops, so no timestamps are needed. A brief
+        detection gap holds the last target; a sustained loss returns the aim
+        to neutral, then fades the weight out and hands the head back to the
+        client.
+        """
+        with self._tracking_lock:
+            if not self._tracking_enabled:
+                return
+            if self._tracker is not None:
+                # Share the current head orientation so the detector can turn
+                # a face pixel into an absolute orientation. Also while paused
+                # (weight 0): the first frames after resuming were captured
+                # during the pause and need the orientation at that time.
+                self._tracker.publish_head_pose(
+                    self.get_current_head_pose()[:3, :3],
+                    self._present_head_pose_time,
+                )
+            if self._tracking_requested_weight <= 0.0:
+                return
+            now = time.monotonic()
+            if self._tracker is not None:
+                target = self._tracker.latest()
+                if target is not None and target.seq != self._tracking_seq:
+                    self._tracking_seq = target.seq
+                    if target.detected:
+                        roll, pitch, yaw = R.from_matrix(target.rotation).as_euler(
+                            "xyz"
+                        )
+                        self._tracking_target_rpy = (
+                            float(roll),
+                            float(pitch),
+                            float(yaw),
+                        )
+                        self._tracking_weight = self._tracking_requested_weight
+                        self._last_face_seen = now
+                        self._face_target = FaceTarget(
+                            detected=True,
+                            x=target.x,
+                            y=target.y,
+                            roll=target.face_roll,
+                            ts=now,
+                        )
+                    else:
+                        # Hold the last target on a transient loss so the head
+                        # doesn't lurch to neutral.
+                        self._face_target = FaceTarget(detected=False, ts=now)
+            face_lost = (
+                self._last_face_seen is not None
+                and now - self._last_face_seen >= self._tracking_lost_timeout
+            )
+            if face_lost:
+                self._tracking_target_rpy = (0.0, 0.0, 0.0)
+            if self._tracking_target_rpy is None:
+                return
+            if self._tracking_aim_rpy is None:
+                self._tracking_aim_rpy = self._pose_rpy(self.get_current_head_pose())
+            max_step = self._tracking_max_step_rad
+            roll, pitch, yaw = (
+                current
+                + min(
+                    max(
+                        self._tracking_p * math.remainder(target - current, math.tau),
+                        -max_step,
+                    ),
+                    max_step,
+                )
+                for current, target in zip(
+                    self._tracking_aim_rpy, self._tracking_target_rpy
+                )
+            )
+            self._tracking_aim_rpy = (roll, pitch, yaw)
+            self._tracking_aim = create_head_pose(
+                roll=roll, pitch=pitch, yaw=yaw, degrees=False
+            )
+            self.ik_required = True
+            if face_lost and all(abs(angle) < 1e-3 for angle in self._tracking_aim_rpy):
+                # Fade the weight out so the head eases back to the client pose.
+                self._tracking_weight *= 1.0 - self._tracking_p
+                if self._tracking_weight < 1e-3:
+                    self.clear_tracking_aim()
+
+    def get_tracked_face(self) -> FaceTarget:
+        """Return the latest face target observed by daemon-side tracking."""
+        return self._face_target
+
     def set_target_head_joint_current(
         self,
         current: Annotated[NDArray[np.float64], (7,)],
@@ -388,6 +724,8 @@ class Backend:
         move: Move,
         play_frequency: float = 100.0,
         initial_goto_duration: float = 0.0,
+        audio_lead_s: float = 0.0,
+        cancel_token: Optional[_PlaybackCancelToken] = None,
     ) -> None:
         """Asynchronously play a Move.
 
@@ -395,12 +733,14 @@ class Backend:
             move (Move): The Move object to be played.
             play_frequency (float): The frequency at which to evaluate the move (in Hz).
             initial_goto_duration (float): Duration for an initial goto to the move's starting position. If 0.0, no initial goto is performed.
+            audio_lead_s (float): How many seconds the audio (if any) starts BEFORE the motion. Positive values compensate for the constant GStreamer playbin latency on the robot so the audio reaches the speaker at the same moment the actuator starts moving. Negative values delay audio relative to motion. No-op when the move has no sound_path. Default 0.
+            cancel_token (_PlaybackCancelToken, optional): If provided, the inner loop polls ``cancel_token.cancelled`` every tick and exits when flipped. Used by ``_async_play_uploaded_move`` to wire ``cancel_move`` to a specific upload_id; direct callers (goto_target, etc.) pass None. Independently of the token, every loop also polls the global ``_stop_move_requested`` flag flipped by ``StopMoveCmd``, so any move is interruptible by ``stop_move``.
+
+        Raises:
+            MoveBusyError: If another move is already running.
 
         """
-        if not self._try_start_move():
-            self.logger.warning("Ignoring play_move request: another move is running.")
-            return
-
+        in_move = self._enter_move()
         try:
             if initial_goto_duration > 0.0:
                 start_head_pose, start_antennas_positions, start_body_yaw = (
@@ -414,31 +754,84 @@ class Backend:
                 )
             sleep_period = 1.0 / play_frequency
 
-            if move.sound_path is not None and self.audio is not None:
+            # Sound handoff.  audio_lead_s shifts the audio start
+            # relative to the motion loop:
+            #   > 0: audio starts first, motion follows after the wait
+            #   < 0: motion starts first, audio follows
+            #   = 0: kick off audio just before entering the loop (legacy behaviour)
+            if move.sound_path is not None and audio_lead_s > 0:
+                self.play_sound(str(move.sound_path))
+                await asyncio.sleep(audio_lead_s)
+            elif move.sound_path is not None and audio_lead_s == 0:
                 self.play_sound(str(move.sound_path))
 
-            t0 = time.time()
-            while time.time() - t0 < move.duration:
-                t = time.time() - t0
+            # Moves are timed with the monotonic clock: the robot has no
+            # real-time clock, so its wall clock jumps when it syncs, often
+            # during the first move after boot.
+            t0 = time.monotonic()
+            # Negative audio_lead_s: schedule sound to fire mid-loop,
+            # |audio_lead_s| seconds after t0. We hold a reference to
+            # the background task so the finally block can cancel it
+            # if the motion loop exits before the sleep elapses (short
+            # move + big negative lead would otherwise leak a task that
+            # plays audio after the move has ended).
+            delayed_sound_task: Optional["asyncio.Task[None]"] = None
+            if move.sound_path is not None and audio_lead_s < 0:
+                sound_path_str = str(move.sound_path)
 
-                head, antennas, body_yaw = move.evaluate(t)
-                if head is not None:
-                    self.set_target_head_pose(head)
-                if body_yaw is not None:
-                    self.set_target_body_yaw(body_yaw)
-                if antennas is not None:
-                    self.set_target_antenna_joint_positions(antennas)
+                async def _delayed_sound() -> None:
+                    try:
+                        await asyncio.sleep(-audio_lead_s)
+                    except asyncio.CancelledError:
+                        return
+                    if cancel_token is not None and cancel_token.cancelled:
+                        return
+                    if self._stop_move_requested:
+                        return
+                    self.play_sound(sound_path_str)
 
-                elapsed = time.time() - t0 - t
-                if elapsed < sleep_period:
-                    await asyncio.sleep(sleep_period - elapsed)
-                else:
-                    await asyncio.sleep(0.001)
+                delayed_sound_task = asyncio.create_task(_delayed_sound())
+            interrupted = False
+            try:
+                while time.monotonic() - t0 < move.duration:
+                    if self._stop_move_requested or (
+                        cancel_token is not None and cancel_token.cancelled
+                    ):
+                        self.logger.info("play_move cancelled, exiting playback loop")
+                        interrupted = True
+                        break
+                    t = time.monotonic() - t0
+
+                    head, antennas, body_yaw = move.evaluate(t)
+                    if head is not None:
+                        self.set_target_head_pose(head)
+                    if body_yaw is not None:
+                        self.set_target_body_yaw(body_yaw)
+                    if antennas is not None:
+                        self.set_target_antenna_joint_positions(antennas)
+
+                    elapsed = time.monotonic() - t0 - t
+                    if elapsed < sleep_period:
+                        await asyncio.sleep(sleep_period - elapsed)
+                    else:
+                        await asyncio.sleep(0.001)
+            finally:
+                # Don't leak the delayed-sound task past the loop. Two
+                # cases this matters: the move duration was shorter
+                # than |audio_lead_s|, or the loop was cancelled before
+                # the sleep elapsed.
+                if delayed_sound_task is not None and not delayed_sound_task.done():
+                    delayed_sound_task.cancel()
+                # Interrupted mid-move: silence the sidecar sound too,
+                # otherwise a recorded move's audio would keep playing to
+                # the end of the WAV after the motion has stopped.
+                if interrupted and move.sound_path is not None:
+                    try:
+                        self.stop_sound()
+                    except Exception as e:
+                        self.logger.warning(f"play_move: stop_sound failed: {e}")
         finally:
-            if move.sound_path is not None and self.audio is not None:
-                # release audio resources after playing the move sound
-                self.audio.stop_playing()
-            self._end_move()
+            self._exit_move(in_move)
 
     async def goto_target(
         self,
@@ -517,9 +910,9 @@ class Backend:
             else start_antennas
         )
 
-        t0 = time.time()
-        while time.time() - t0 < duration:
-            t = time.time() - t0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < duration:
+            t = time.monotonic() - t0
 
             interp_time = time_trajectory(t / duration, method=method)
 
@@ -532,7 +925,7 @@ class Backend:
             self.set_target_antenna_joint_positions(antennas_joint)
             await asyncio.sleep(0.01)
 
-    def set_recording_publisher(self, publisher: zenoh.Publisher) -> None:
+    def set_recording_publisher(self, publisher: Publisher) -> None:
         """Set the publisher for recording data.
 
         Args:
@@ -569,7 +962,7 @@ class Backend:
             recorded_data, self.recorded_data = self.recorded_data, []
         # Publish outside the lock
         if self.recording_publisher is not None:
-            self.recording_publisher.put(json.dumps(recorded_data))
+            self.recording_publisher.put(RecordedDataMsg(data=recorded_data))
         else:
             self.logger.warning(
                 "stop_recording called but recording_publisher is not set; dropping data."
@@ -672,18 +1065,46 @@ class Backend:
             return f.read()
 
     # Multimedia methods
-    def play_sound(self, sound_file: str) -> None:
+    def play_sound(self, sound_file: str) -> bool:
         """Play a sound file from the assets directory.
 
-        If the file is not found in the assets directory, try to load the path itself.
+        Delegates to the media server's play_sound method.  If the server
+        is not available (no_media mode), this is a no-op.
 
         Args:
             sound_file (str): The name of the sound file to play (e.g., "wake_up.wav").
 
+        Returns:
+            False if the media server could not play the file (see
+            ``NO_SUCH_SOUND``); True otherwise, including in no_media mode.
+
+        Raises:
+            RuntimeError: If the media server found the file but could not
+                start playback.
+
         """
-        if self.audio:
-            self.audio.start_playing()
-            self.audio.play_sound(sound_file)
+        if self._media_server is None:
+            return True
+        played: bool = self._media_server.play_sound(sound_file)
+        return played
+
+    def stop_sound(self) -> None:
+        """Stop the currently playing sound file.
+
+        Delegates to the media server's stop_sound method.  If the server
+        is not available (no_media mode), this is a no-op.
+        """
+        if self._media_server is not None:
+            self._media_server.stop_sound()
+
+    def clear_incoming_audio(self) -> None:
+        """Flush incoming WebRTC audio queued for the speaker (barge-in).
+
+        Delegates to the media server.  If the server is not available
+        (no_media mode), this is a no-op.
+        """
+        if self._media_server is not None:
+            self._media_server.clear_incoming_audio()
 
     # Basic move definitions
     INIT_HEAD_POSE = np.eye(4)
@@ -698,6 +1119,9 @@ class Backend:
         1.0032234352772091,
     ]
 
+    INIT_ANTENNAS_JOINT_POSITIONS = np.array(
+        (-0.1745, 0.1745)
+    )  # ~10° offset to reduce shaking at vertical
     SLEEP_ANTENNAS_JOINT_POSITIONS = np.array((-3.05, 3.05))
     SLEEP_HEAD_POSE = np.array(
         [
@@ -708,33 +1132,99 @@ class Backend:
         ]
     )
 
-    async def wake_up(self) -> None:
-        """Wake up the robot - go to the initial head position and play the wake up emote and sound."""
-        await asyncio.sleep(0.1)
+    # Bounds the goto interpolation tail, not the hardware: play_move never
+    # evaluates a move at exactly t=duration, so the last written target sits
+    # a (velocity-eased) tick short of the commanded endpoint.
+    INIT_TARGET_ATOL: float = 1e-2
 
-        _, _, magic_distance = distance_between_poses(
-            self.get_current_head_pose(), self.INIT_HEAD_POSE
+    # Radius (magic units) around SLEEP_HEAD_POSE within which the robot counts
+    # as already down. Shared by goto_sleep's "no travel needed" branch and
+    # is_at_sleep_pose() so the trajectory and the skip can't drift apart.
+    SLEEP_POSE_MAGIC_ATOL: float = 10.0
+
+    def is_awake_at_init_pose(self) -> bool:
+        """Motors on and init is the pose the controller is actively holding.
+
+        Compares the commanded targets, not the measured pose: a head sagging
+        a few mm under its own weight while commanded to init IS standing at
+        init, and per-unit calibration residual must not flip the answer.
+        """
+        if self.target_head_pose is None or self.target_antenna_joint_positions is None:
+            return False
+        return (
+            self.get_motor_control_mode() == MotorControlMode.Enabled
+            and bool(
+                np.allclose(
+                    self.target_head_pose,
+                    self.INIT_HEAD_POSE,
+                    atol=self.INIT_TARGET_ATOL,
+                )
+            )
+            and bool(
+                np.allclose(
+                    self.target_antenna_joint_positions,
+                    self.INIT_ANTENNAS_JOINT_POSITIONS,
+                    atol=self.INIT_TARGET_ATOL,
+                )
+            )
         )
 
-        await self.goto_target(
-            self.INIT_HEAD_POSE,
-            antennas=np.array((0.0, 0.0)),
-            duration=magic_distance * 20 / 1000,  # ms_per_magic_mm = 10
+    def is_at_sleep_pose(self) -> bool:
+        """Head physically resting within the sleep-pose radius.
+
+        Reads the measured pose, not the commanded target: a limp robot has no
+        meaningful target, and the whole point is to tell a robot parked down by
+        a clean leave sequence from one left limp mid-pose by a crashed app.
+        """
+        if self.current_head_pose is None:
+            return False
+        _, _, dist_to_sleep_pose = distance_between_poses(
+            self.get_current_head_pose(), self.SLEEP_HEAD_POSE
         )
+        return bool(dist_to_sleep_pose <= self.SLEEP_POSE_MAGIC_ATOL)
+
+    async def wake_up(self, *, force: bool = False) -> None:
+        """Wake up the robot - go to the initial head position and play the wake up emote and sound.
+
+        Stands down (silently - no motion, no sound) when the robot is already
+        awake at the init pose, so a boot-time ``wake_up`` after a session
+        handoff doesn't replay the emote. The wake-completed callback still
+        fires either way: the robot IS awake. ``force=True`` bypasses the
+        stand-down, e.g. for a deliberate replay or a caller that just
+        enabled the motors itself and knows a real wake is due.
+        """
         await asyncio.sleep(0.1)
 
-        # Toudoum
-        self.play_sound("wake_up.wav")
+        if not force and self.is_awake_at_init_pose():
+            if self._on_wake_up_callback is not None:
+                self._on_wake_up_callback()
+            return
 
-        # Roll 20° to the left
-        pose = self.INIT_HEAD_POSE.copy()
-        pose[:3, :3] = R.from_euler("xyz", [20, 0, 0], degrees=True).as_matrix()
-        await self.goto_target(pose, duration=0.2)
+        with self._move_guard():
+            _, _, magic_distance = distance_between_poses(
+                self.get_current_head_pose(), self.INIT_HEAD_POSE
+            )
+            await self.goto_target(
+                self.INIT_HEAD_POSE,
+                antennas=self.INIT_ANTENNAS_JOINT_POSITIONS,
+                duration=magic_distance * 20 / 1000,  # ms_per_magic_mm = 10
+            )
+            await asyncio.sleep(0.1)
 
-        # Go back to the initial position
-        await self.goto_target(self.INIT_HEAD_POSE, duration=0.2)
-        if self.audio:
-            self.audio.stop_playing()
+            # Toudoum
+            self.play_sound("wake_up.wav")
+
+            # Roll 20° to the left
+            pose = self.INIT_HEAD_POSE.copy()
+            pose[:3, :3] = R.from_euler("xyz", [20, 0, 0], degrees=True).as_matrix()
+            await self.goto_target(pose, duration=0.2)
+
+            # Go back to the initial position
+            await self.goto_target(self.INIT_HEAD_POSE, duration=0.2)
+
+        # Outside the guard: the callback may start an app that moves at once.
+        if self._on_wake_up_callback is not None:
+            self._on_wake_up_callback()
 
     async def goto_sleep(self) -> None:
         """Put the robot to sleep by moving the head and antennas to a predefined sleep position.
@@ -744,41 +1234,111 @@ class Backend:
             - If we are far from the initial position, we move there first.
             - If we are close to the initial position, we move directly to the sleep position.
         """
-        # Magic units
-        _, _, dist_to_sleep_pose = distance_between_poses(
-            self.get_current_head_pose(), self.SLEEP_HEAD_POSE
-        )
-        _, _, dist_to_init_pose = distance_between_poses(
+        self._quiesce_aim_sources()
+
+        # Guard held until the torque cut, so no move lands on a limp robot.
+        with self._move_guard():
+            # Magic units
+            _, _, dist_to_sleep_pose = distance_between_poses(
+                self.get_current_head_pose(), self.SLEEP_HEAD_POSE
+            )
+            _, _, dist_to_init_pose = distance_between_poses(
+                self.get_current_head_pose(), self.INIT_HEAD_POSE
+            )
+            sleep_time = 2.0
+
+            # Thresholds found empirically.
+            if dist_to_sleep_pose > self.SLEEP_POSE_MAGIC_ATOL:
+                if dist_to_init_pose > 30:
+                    # Move to the initial position
+                    await self.goto_target(
+                        self.INIT_HEAD_POSE,
+                        antennas=self.INIT_ANTENNAS_JOINT_POSITIONS,
+                        duration=1,
+                    )
+                    await asyncio.sleep(0.2)
+
+                self.play_sound("go_sleep.wav")
+
+                # Move to the sleep position
+                await self.goto_target(
+                    self.SLEEP_HEAD_POSE,
+                    antennas=self.SLEEP_ANTENNAS_JOINT_POSITIONS,
+                    duration=2,
+                )
+            else:
+                # The sound doesn't play fully if we don't wait enough
+                self.play_sound("go_sleep.wav")
+                sleep_time += 3
+
+            self._last_head_pose = self.SLEEP_HEAD_POSE
+            await asyncio.sleep(sleep_time)
+
+            # Rest limp at the sleep pose, like a fresh boot.
+            self.set_motor_control_mode(MotorControlMode.Disabled)
+
+    def _quiesce_aim_sources(self) -> None:
+        """Silence every secondary head-aim source before a scripted move.
+
+        Wobbling and leftover speech offsets are added on top of the commanded
+        target, and head tracking is a primary aim source in its own right, so
+        any of them left running would fight the trajectory.
+        """
+        if self._media_server is not None:
+            self._media_server.disable_wobbling()
+        self.set_speech_offsets((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        self.disable_head_tracking()
+
+    async def reset_to_init(self) -> None:
+        """Bring the robot to the init pose, under position control, from ANY motor state.
+
+        Torque on (``enable_motors`` pins every target to the measured pose, so
+        nothing snaps), gravity compensation and per-motor torque overrides
+        cleared, aim sources quiesced, then a lift to the init pose.
+        """
+        await self.stop_running_move()
+
+        # Ordered: quiesce first so tracking can't re-aim the head between the
+        # torque coming back and the lift starting.
+        self._quiesce_aim_sources()
+        self.set_motor_control_mode(MotorControlMode.Enabled)
+
+        _, _, magic_distance = distance_between_poses(
             self.get_current_head_pose(), self.INIT_HEAD_POSE
         )
-        sleep_time = 2.0
+        await self.goto_target(
+            self.INIT_HEAD_POSE,
+            antennas=self.INIT_ANTENNAS_JOINT_POSITIONS,
+            # Same magic-unit scaling as wake_up, floored so a head already at
+            # init still gets a real (if brief) move rather than a zero-length
+            # one, and capped so a fully drooped head doesn't crawl back up.
+            duration=float(np.clip(magic_distance * 20 / 1000, 0.3, 1.5)),
+        )
 
-        # Thresholds found empirically.
-        if dist_to_sleep_pose > 10:
-            if dist_to_init_pose > 30:
-                # Move to the initial position
-                await self.goto_target(
-                    self.INIT_HEAD_POSE, antennas=np.array((0.0, 0.0)), duration=1
-                )
-                await asyncio.sleep(0.2)
+    async def reset_to_sleep(self) -> None:
+        """Put the robot to sleep from ANY motor state the last app left behind.
 
-            self.play_sound("go_sleep.wav")
+        ``goto_sleep()`` assumes it inherits a robot under position control.
+        When that assumption is broken it degrades silently instead of failing:
+        under gravity compensation the control loop ignores position targets
+        outright, so the whole trajectory is written into the void and the final
+        torque cut drops the head from wherever it happened to be. Motors left
+        limp - globally or per-motor via ``set_torque(ids=...)`` - are just as
+        bad, and none of these paths are hypothetical: a crashed app, a killed
+        tab or a dropped Wi-Fi link all skip the client's own cleanup.
 
-            # Move to the sleep position
-            await self.goto_target(
-                self.SLEEP_HEAD_POSE,
-                antennas=self.SLEEP_ANTENNAS_JOINT_POSITIONS,
-                duration=2,
-            )
-        else:
-            # The sound doesn't play fully if we don't wait enough
-            self.play_sound("go_sleep.wav")
-            sleep_time += 3
+        So re-establish the assumption first with ``reset_to_init()``, then
+        ``goto_sleep()``, which ends limp at the sleep pose. The lift to init is
+        what makes the result predictable - it collapses every possible
+        inherited pose into the one starting point the sleep trajectory was
+        tuned for.
+        """
+        await self.stop_running_move()
+        with self._move_guard():
+            await self.reset_to_init()
+            await asyncio.sleep(0.2)
 
-        self._last_head_pose = self.SLEEP_HEAD_POSE
-        await asyncio.sleep(sleep_time)
-        if self.audio:
-            self.audio.stop_playing()
+            await self.goto_sleep()
 
     # Motor control modes
     @abstractmethod
@@ -843,179 +1403,156 @@ class Backend:
             "passive_7_z": self.head_kinematics.get_joint("passive_7_z"),  # type: ignore [union-attr]
         }
 
-    def setup_webrtc_interface(self, gst_webrtc: Any) -> None:
-        """Set up the WebRTC interface for motor control.
+    # ~10 Hz: fast enough to track a speaker turning, slow enough to keep the
+    # blocking ReSpeaker USB reads off the ~30 Hz pose-push loop.
+    DOA_POLL_INTERVAL_S = 0.1
+    # How long close() waits for the poller thread before disposing the device
+    # anyway (under `_doa_usb_lock`, so never mid-read).
+    DOA_CLOSE_JOIN_TIMEOUT_S = 1.0
+    # The poller exits after this long without a cache consumer. DoA rides
+    # the state snapshot, so "demand" means any connected client reading
+    # state; the gain is that an idle daemon (no client at all - the common
+    # state for an always-on robot) generates zero USB traffic. Must stay
+    # comfortably above any plausible REST polling cadence: the idle exit
+    # clears the cache, so a client polling slower than this would only
+    # ever see the null it re-primed on its previous request.
+    DOA_IDLE_STOP_S = 60.0
 
-        Args:
-            gst_webrtc (Any): The GstWebRTC instance to setup.
+    def _note_doa_demand(self) -> None:
+        """Record cache demand and make sure the poller is running.
 
+        Spawning is guarded by ``_doa_lock`` so the ~30 Hz push loop and
+        concurrent REST requests can't start two threads.
         """
-        _loop = asyncio.new_event_loop()
-        threading.Thread(target=_loop.run_forever, daemon=True).start()
+        now = time.monotonic()
+        with self._doa_lock:
+            self._doa_demand_ts = now
+            if self._doa_thread is not None and self._doa_thread.is_alive():
+                return
+            self._doa_thread = threading.Thread(
+                target=self._doa_poll_loop, name="doa-poller", daemon=True
+            )
+            self._doa_thread.start()
 
-        def _threadsafe_handler(peer_id: str, message: str) -> None:
-            _loop.call_soon_threadsafe(self._handle_webrtc_message, peer_id, message)
+    def _doa_poll_loop(self) -> None:
+        """Cache the latest DoA reading until shutdown or idle timeout.
 
-        gst_webrtc.set_message_handler(_threadsafe_handler)
-        self._send_message_to_webrtc = gst_webrtc.send_data_message
+        ``get_DoA()`` is a blocking USB control transfer with no bounded
+        latency (retry handshake of up to 100 attempts, 100 s worst-case
+        transfer timeout), so it must never run on the ~30 Hz pose-push
+        path or the HTTP event loop. This thread is the only place the
+        daemon reads DoA; every consumer goes through the cache (see
+        :meth:`read_doa`). Reads hold ``_doa_usb_lock`` so they never
+        interleave with the audio-config commands' own ReSpeaker
+        conversation, and every failure path is swallowed so a flaky USB
+        read can never take the thread down.
+        """
+        while not self._doa_stop.is_set():
+            with self._doa_lock:
+                idle_for = time.monotonic() - self._doa_demand_ts
+            if idle_for > self.DOA_IDLE_STOP_S:
+                with self._doa_lock:
+                    # Never serve a pre-idle reading to a late consumer.
+                    self._last_doa = None
+                return
+            try:
+                with self._doa_usb_lock:
+                    reading = self.doa.get_DoA() if self.doa is not None else None
+            except Exception:  # noqa: BLE001 - never kill the poller
+                reading = None
+            with self._doa_lock:
+                self._last_doa = reading
+            # `wait()` returns True once stopped, False on timeout - so this
+            # both paces the poll and exits promptly on shutdown.
+            if self._doa_stop.wait(self.DOA_POLL_INTERVAL_S):
+                return
 
-    def _handle_webrtc_message(self, peer_id: str, message: str) -> None:
-        message_data = json.loads(message)
+    def read_doa(self) -> DoaSnapshot | None:
+        """Return the latest cached DoA reading, or ``None``.
+
+        Never blocks: serves both the ~30 Hz pose push (via
+        :meth:`build_state_snapshot`) and the REST surface (`/state/doa`,
+        `/state/full?with_doa=true`). Registers demand so the poller
+        (re)starts, and returns ``None`` when no ReSpeaker is present or
+        the first poll hasn't landed yet (~one ``DOA_POLL_INTERVAL_S``
+        after the first demand).
+        """
+        if self.doa is None or not self.doa.available:
+            return None
+        self._note_doa_demand()
+        with self._doa_lock:
+            reading = self._last_doa
+        if reading is None:
+            return None
+        angle, speech_detected = reading
+        return DoaSnapshot(angle=angle, speech_detected=speech_detected)
+
+    def build_state_snapshot(self) -> StateSnapshot:
+        """Build the present-state snapshot sent to clients.
+
+        Single source of truth for both the polled ``get_state`` reply and
+        the pushed pose stream (see :meth:`build_state_json`). All getters
+        read cached motor values (``get_last_position``), so this is cheap
+        and safe to call from a thread other than the motor loop.
+        """
+        return StateSnapshot(
+            head_pose=self.get_present_head_pose().tolist()
+            if self.current_head_pose is not None
+            else None,
+            antennas=self.get_present_antenna_joint_positions().tolist()
+            if self.current_antenna_joint_positions is not None
+            else None,
+            # Per-motor head values (7, body yaw at [0]) so WebRTC clients
+            # can check the physical pose motor by motor without the LAN
+            # /ws/sdk stream. The antennas need no twin field: `antennas`
+            # already is the two motor values.
+            head_joint_positions=self.get_present_head_joint_positions().tolist()
+            if self.current_head_joint_positions is not None
+            else None,
+            body_yaw=self.get_present_body_yaw(),
+            motor_mode=self.get_motor_control_mode(),
+            is_recording=self.is_recording,
+            is_move_running=self.is_move_running,
+            face_target=self.get_tracked_face(),
+            # Sound Direction of Arrival (ReSpeaker mic array), or None when
+            # unavailable. Cached, never blocks (see _doa_poll_loop).
+            doa=self.read_doa(),
+            # IMU (wireless only), or None on Lite/sim or when the cache is stale.
+            imu=self.get_imu_data(),
+        )
+
+    def build_state_dict(self) -> dict[str, Any]:
+        """JSON-safe dict view of :meth:`build_state_snapshot`.
+
+        Used by the ``get_state`` reply, whose envelope is assembled by the
+        transport as a plain dict.
+        """
+        return self.build_state_snapshot().model_dump(mode="json")
+
+    def build_state_json(self) -> Optional[str]:
+        """Serialize the present state as the client-facing envelope.
+
+        Returns the ``{"state": ..., "seq": ...}`` payload, or ``None`` if
+        it can't be built yet. Wired into the media server as the
+        pose-stream provider (``set_pose_provider``) so the daemon can
+        *push* pose over the unreliable/unordered ``pose`` data channel at
+        a steady rate instead of the client round-tripping ``get_state``
+        over Wi-Fi. Returning ``None`` (e.g. before the first kinematics
+        update, or during shutdown) simply skips that tick.
+        """
         try:
-            self._process_webrtc_command(peer_id, message_data)
-        except Exception as e:
-            self.logger.error(f"WebRTC command error: {e}")
-            self._send_webrtc_response(peer_id, {"error": str(e)})
+            snapshot = self.build_state_snapshot()
+        except Exception:
+            return None
+        self._pose_seq += 1
+        return PoseFrame(state=snapshot, seq=self._pose_seq).model_dump_json()
 
-    def _process_webrtc_command(self, peer_id: str, data: dict[str, Any]) -> None:
-        """Process a WebRTC command from the data channel."""
-        # === HEAD POSE ===
-        if "set_target" in data:
-            target_pose = data["set_target"]
-            self.set_target_head_pose(np.array(target_pose))
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "set_target"}
-            )
+    def set_on_wake_up_callback(self, callback: Callable[[], None]) -> None:
+        """Wire a callback fired once each time ``wake_up()`` completes.
 
-        # === BODY YAW ===
-        elif "set_body_yaw" in data:
-            yaw = float(data["set_body_yaw"])
-            self.set_target_body_yaw(yaw)
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "set_body_yaw"}
-            )
-
-        # === ANTENNAS ===
-        elif "set_antennas" in data:
-            positions = data["set_antennas"]  # [right, left] in radians
-            self.set_target_antenna_joint_positions(np.array(positions))
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "set_antennas"}
-            )
-
-        # === SMOOTH GOTO ===
-        elif "goto_target" in data:
-            params = data["goto_target"]
-            head = np.array(params["head"]) if params.get("head") else None
-            antennas = np.array(params["antennas"]) if params.get("antennas") else None
-            duration = float(params.get("duration", 0.5))
-            body_yaw = (
-                float(params["body_yaw"])
-                if params.get("body_yaw") is not None
-                else None
-            )
-            # Run async goto in background
-            asyncio.create_task(
-                self._webrtc_goto(peer_id, head, antennas, duration, body_yaw)
-            )
-
-        # === ANIMATIONS ===
-        elif "wake_up" in data:
-            asyncio.create_task(self._webrtc_wake_up(peer_id))
-
-        elif "goto_sleep" in data:
-            asyncio.create_task(self._webrtc_goto_sleep(peer_id))
-
-        # === AUDIO ===
-        elif "play_sound" in data:
-            sound_file = data["play_sound"]
-            self.play_sound(sound_file)
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "play_sound"}
-            )
-
-        # === MOTOR CONTROL ===
-        elif "set_motor_mode" in data:
-            mode_str = data["set_motor_mode"]
-            mode = MotorControlMode(mode_str)
-            self.set_motor_control_mode(mode)
-            self._send_webrtc_response(
-                peer_id, {"motor_mode": mode_str, "status": "ok"}
-            )
-
-        elif "get_motor_mode" in data:
-            mode = self.get_motor_control_mode()
-            self._send_webrtc_response(peer_id, {"motor_mode": mode.value})
-
-        # === STATE QUERIES ===
-        elif "get_state" in data:
-            state = {
-                "head_pose": self.get_present_head_pose().tolist()
-                if self.current_head_pose is not None
-                else None,
-                "antennas": self.get_present_antenna_joint_positions().tolist()
-                if self.current_antenna_joint_positions is not None
-                else None,
-                "body_yaw": self.get_present_body_yaw(),
-                "motor_mode": self.get_motor_control_mode().value,
-                "is_recording": self.is_recording,
-                "is_move_running": self.is_move_running,
-            }
-            self._send_webrtc_response(peer_id, {"state": state})
-
-        # === RECORDING ===
-        elif "start_recording" in data:
-            self.start_recording()
-            self._send_webrtc_response(
-                peer_id,
-                {"status": "ok", "command": "start_recording", "is_recording": True},
-            )
-
-        elif "stop_recording" in data:
-            self.stop_recording()
-            self._send_webrtc_response(
-                peer_id,
-                {"status": "ok", "command": "stop_recording", "is_recording": False},
-            )
-
-        else:
-            self._send_webrtc_response(
-                peer_id, {"error": "Unknown command", "received": list(data.keys())}
-            )
-
-    async def _webrtc_goto(
-        self,
-        peer_id: str,
-        head: Any,
-        antennas: Any,
-        duration: float,
-        body_yaw: float | None,
-    ) -> None:
-        """Execute goto_target and send response when done."""
-        try:
-            await self.goto_target(
-                head=head, antennas=antennas, duration=duration, body_yaw=body_yaw
-            )
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "goto_target", "completed": True}
-            )
-        except Exception as e:
-            self._send_webrtc_response(
-                peer_id, {"error": str(e), "command": "goto_target"}
-            )
-
-    async def _webrtc_wake_up(self, peer_id: str) -> None:
-        """Execute wake_up and send response when done."""
-        try:
-            await self.wake_up()
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "wake_up", "completed": True}
-            )
-        except Exception as e:
-            self._send_webrtc_response(peer_id, {"error": str(e), "command": "wake_up"})
-
-    async def _webrtc_goto_sleep(self, peer_id: str) -> None:
-        """Execute goto_sleep and send response when done."""
-        try:
-            await self.goto_sleep()
-            self._send_webrtc_response(
-                peer_id, {"status": "ok", "command": "goto_sleep", "completed": True}
-            )
-        except Exception as e:
-            self._send_webrtc_response(
-                peer_id, {"error": str(e), "command": "goto_sleep"}
-            )
-
-    def _send_webrtc_response(self, peer_id: str, response: dict[str, Any]) -> None:
-        if self._send_message_to_webrtc:
-            self._send_message_to_webrtc(peer_id, json.dumps(response))
+        ``Daemon`` injects this to auto-start a configured startup app after
+        the robot wakes, regardless of how the wake was triggered. The callback
+        runs inside the event loop, so it must return promptly (it schedules
+        any async work as a task).
+        """
+        self._on_wake_up_callback = callback

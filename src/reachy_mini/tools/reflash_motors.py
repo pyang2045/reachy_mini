@@ -4,17 +4,16 @@ import argparse
 from importlib.resources import files
 from typing import Optional
 
-import questionary
 from rich.console import Console
 
 import reachy_mini
-from reachy_mini.daemon.utils import find_serial_port
 from reachy_mini.tools.setup_motor import (
     check_configuration,
     light_led_down,
     light_led_up,
     setup_motor,
 )
+from reachy_mini.utils.daemon import find_serial_port
 from reachy_mini.utils.hardware_config.parser import parse_yaml_config
 
 BAUDRATE = 1000000
@@ -49,6 +48,8 @@ def reflash_motors_if_needed(
     config = parse_yaml_config(config_file_path)
     motors = list(config.motors.keys())
     if serialport is None:
+        import questionary  # interactive only; 350 ms import on the CM4
+
         console.print(
             "Which version of Reachy Mini are you using?",
         )
@@ -90,11 +91,19 @@ def reflash_motors_if_needed(
                 style="yellow",
             )
             continue
-        except RuntimeError:
-            console.print(
-                f"[INFO] Motor '{motor_name}' needs to be reflashed.",
-                style="blue",
-            )
+        except RuntimeError as e:
+            if "No motor with ID" in str(e):
+                console.print(
+                    f"[WARN] Motor '{motor_name}' (ID {motor_config.id}) not found on the bus. "
+                    "Check that the motor is properly connected.",
+                    style="red",
+                )
+                continue
+            else:
+                console.print(
+                    f"[INFO] Motor '{motor_name}' needs to be reflashed.",
+                    style="blue",
+                )
 
         from_id = motor_config.id
 

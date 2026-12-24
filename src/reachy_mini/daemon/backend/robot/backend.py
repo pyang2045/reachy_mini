@@ -5,24 +5,27 @@ It handles the control loop, joint positions, torque enabling/disabling, and pro
 It uses the `ReachyMiniMotorController` to communicate with the robot's motors.
 """
 
-import json
 import logging
 import struct
 import time
-from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import Event  # It seems to be more accurate than threading.Event
 from typing import Annotated, Any
 
-import log_throttling
 import numpy as np
 import numpy.typing as npt
-import zenoh
 from reachy_mini_motor_controller import ReachyMiniPyControlLoop
 
+from reachy_mini.io.protocol import (
+    HeadPoseMsg,
+    ImuDataMsg,
+    JointPositionsMsg,
+    MotorControlMode,
+    RobotBackendStatus,
+)
 from reachy_mini.utils.hardware_config.parser import parse_yaml_config
 
-from ..abstract import Backend, MotorControlMode
+from ..abstract import Backend
 
 
 class RobotBackend(Backend):
@@ -88,6 +91,12 @@ class RobotBackend(Backend):
 
         self.motor_control_mode = self._infer_control_mode()
         self._torque_enabled = self.motor_control_mode != MotorControlMode.Disabled
+        # set_motor_torque_ids() drives the controller under the global mode's
+        # back, so afterwards `motor_control_mode` describes an intent the
+        # hardware no longer matches. This flag records that divergence so the
+        # next set_motor_control_mode() does the real work instead of
+        # short-circuiting on an equal-looking mode.
+        self._partial_torque_override = False
         self.logger.info(f"Motor control mode: {self.motor_control_mode}")
         self.last_alive: float | None = None
 
@@ -106,8 +115,6 @@ class RobotBackend(Backend):
 
         self._current_head_operation_mode = -1  # Default to torque control mode
         self._current_antennas_operation_mode = -1  # Default to torque control mode
-        self.target_antenna_joint_current = None  # Placeholder for antenna joint torque
-        self.target_head_joint_current = None  # Placeholder for head joint torque
 
         if hardware_error_check_frequency <= 0:
             raise ValueError(
@@ -131,7 +138,17 @@ class RobotBackend(Backend):
         else:
             self.bmi088 = None
 
-        self.imu_publisher: zenoh.Publisher | None = None
+        # Latest IMU reading as (msg, monotonic ts), refreshed by the control
+        # loop and served by `get_imu_data`. Only `_read_imu` (see its
+        # docstring) may touch the BMI088.
+        self._last_imu: tuple[ImuDataMsg, float] | None = None
+        # Temperature drifts slowly: re-read it once a second, not every tick.
+        self._imu_temperature: tuple[float, float] | None = None
+
+    # A cached reading older than this is treated as absent: 0.5 s is 25
+    # control-loop periods at 50 Hz, so the loop is stalled (e.g. died on a
+    # motor error) and the data no longer describes the present.
+    IMU_CACHE_FRESH_S = 0.5
 
     def run(self) -> None:
         """Run the control loop for the robot backend.
@@ -200,33 +217,30 @@ class RobotBackend(Backend):
                         .astype(int)
                         .tolist()
                     )
-                    # Body rotation torque control is not supported with feetech motors
-                    # self.c.set_body_rotation_goal_current(int(self.target_head_joint_current[0]))
 
             if self._current_antennas_operation_mode != 0:  # if position control mode
                 if self.target_antenna_joint_positions is not None:
                     self.c.set_antennas_positions(
                         self.target_antenna_joint_positions.tolist()
                     )
-            # Antenna torque control is not supported with feetech motors
-            # else:
-            #     if self.target_antenna_joint_current is not None:
-            #         self.c.set_antennas_goal_current(
-            #            np.round(self.target_antenna_joint_current, 0).astype(int).tolist()
-            #         )
 
         if (
             self.joint_positions_publisher is not None
             and self.pose_publisher is not None
         ):
             try:
-                head_positions, antenna_positions = self.get_all_joint_positions()
+                head_positions, antenna_positions, read_time = (
+                    self._read_joint_positions()
+                )
 
                 # Update the head kinematics model with the current head positions
                 self.update_head_kinematics_model(
                     np.array(head_positions),
                     np.array(antenna_positions),
                 )
+                self._present_head_pose_time = read_time
+
+                self.step_head_tracking()
 
                 # Update the target head joint positions from IK if necessary
                 # - does nothing if the targets did not change
@@ -236,32 +250,31 @@ class RobotBackend(Backend):
                             self.target_head_pose, self.target_body_yaw
                         )
                     except ValueError as e:
-                        log_throttling.by_time(self.logger, interval=0.5).warning(
-                            f"IK error: {e}"
-                        )
+                        self._log_ik_error(e)
 
                 if not self.is_shutting_down:
                     self.joint_positions_publisher.put(
-                        json.dumps(
-                            {
-                                "head_joint_positions": head_positions,
-                                "antennas_joint_positions": antenna_positions,
-                            }
+                        JointPositionsMsg(
+                            head_joint_positions=head_positions,
+                            antennas_joint_positions=antenna_positions,
                         )
                     )
                     self.pose_publisher.put(
-                        json.dumps(
-                            {
-                                "head_pose": self.get_present_head_pose().tolist(),
-                            }
+                        HeadPoseMsg(
+                            head_pose=self.get_present_head_pose().tolist(),
                         )
                     )
 
-                    # Publish IMU data if available
-                    if self.imu_publisher is not None and self.bmi088 is not None:
-                        imu_data = self.get_imu_data()
-                        if imu_data is not None:
-                            self.imu_publisher.put(json.dumps(imu_data))
+                    # Note: this block inherits the joint/pose publisher
+                    # guards above, so the IMU cache is only refreshed once
+                    # `WSServer.start()` has wired the publishers (it sets
+                    # all four together).
+                    if self.bmi088 is not None:
+                        imu_msg = self._read_imu()
+                        if imu_msg is not None:
+                            self._last_imu = (imu_msg, time.monotonic())
+                            if self.imu_publisher is not None:
+                                self.imu_publisher.put(imu_msg)
 
                 self.last_alive = time.time()
 
@@ -322,13 +335,34 @@ class RobotBackend(Backend):
 
     def get_status(self) -> "RobotBackendStatus":
         """Get the current status of the robot backend."""
+        self._status.ready = self.ready.is_set() and not self.should_stop.is_set()
+        self._status.last_alive = self.last_alive
         self._status.error = self.error
         self._status.motor_control_mode = self.motor_control_mode
         return self._status
 
     def enable_motors(self) -> None:
-        """Enable the motors by turning the torque on."""
+        """Enable motor torque; pin all targets to present pose first to avoid a snap."""
         assert self.c is not None, "Motor controller not initialized or already closed."
+
+        motor_pos = self.c.get_last_position()
+        present_head_joints = np.array([motor_pos.body_yaw] + motor_pos.stewart)
+        present_antennas = np.array(motor_pos.antennas)
+
+        # Setter clears ik_required so the next IK tick can't overwrite the pin.
+        self.set_target_head_joint_positions(present_head_joints)
+        self.set_target_antenna_joint_positions(present_antennas)
+        # Keep Cartesian target consistent (current_head_pose is FK'd each tick)
+        # so a later body_yaw-only setTarget can't re-arm IK against a stale pose.
+        if self.current_head_pose is not None:
+            self.target_head_pose = self.current_head_pose
+        self.target_body_yaw = float(motor_pos.body_yaw)
+
+        if self._current_head_operation_mode != 0:
+            self.c.set_stewart_platform_position(present_head_joints[1:].tolist())
+            self.c.set_body_rotation(present_head_joints[0])
+        if self._current_antennas_operation_mode != 0:
+            self.c.set_antennas_positions(present_antennas.tolist())
 
         self.c.enable_torque()
         self._torque_enabled = True
@@ -352,9 +386,8 @@ class RobotBackend(Backend):
             5: current-based position control.
 
         Important:
-            This method does not work well with the current feetech motors (body rotation), as they do not support torque control.
-            So the method disables the antennas when in torque control mode.
-            The dynamixel motors used for the head do support torque control, so this method works as expected.
+            In torque control mode only the Stewart platform is current-controlled;
+            the body rotation motor is disabled.
 
         Args:
             mode (int): The operation mode for the head motors.
@@ -402,8 +435,7 @@ class RobotBackend(Backend):
             mode (int): The operation mode for the antennas motors (0: torque control, 3: position control, 5: current-based position control).
 
         Important:
-            This method does not work well with the current feetech motors, as they do not support torque control.
-            So the method disables the antennas when in torque control mode.
+            In torque control mode the antennas are disabled, not current-controlled.
 
         Args:
             mode (int): The operation mode for the antennas motors.
@@ -443,14 +475,42 @@ class RobotBackend(Backend):
                     and the second list is for the antenna joint positions.
 
         """
+        head, antennas, _ = self._read_joint_positions()
+        return head, antennas
+
+    # The motor read loop runs at the control-loop rate, so a reading handed
+    # over by get_last_position() is normally less than two periods old. An
+    # older or future stamp means it cannot be trusted as a read time.
+    _MAX_POSITION_READ_AGE_S = 0.1
+
+    def _read_joint_positions(
+        self,
+    ) -> tuple[list[float], list[float], float | None]:
+        """Return head and antenna joint positions and when they were read.
+
+        The read time is in ``time.monotonic()`` seconds, converted from the
+        motor controller's wall-clock stamp, or None if the stamp is missing
+        or implausible.
+        """
         assert self.c is not None, "Motor controller not initialized or already closed."
         positions = self.c.get_last_position()
+        read_time = self._position_read_monotonic(
+            getattr(positions, "timestamp", None), time.time(), time.monotonic()
+        )
+        head = [positions.body_yaw] + list(positions.stewart)
+        return head, list(positions.antennas), read_time
 
-        yaw = positions.body_yaw
-        antennas = positions.antennas
-        dofs = positions.stewart
-
-        return [yaw] + list(dofs), list(antennas)
+    @classmethod
+    def _position_read_monotonic(
+        cls, stamp: float | None, wall_now: float, monotonic_now: float
+    ) -> float | None:
+        """Convert a wall-clock read stamp to monotonic time, if plausible."""
+        if stamp is None:
+            return None
+        age = wall_now - float(stamp)
+        if not 0.0 <= age <= cls._MAX_POSITION_READ_AGE_S:
+            return None
+        return monotonic_now - age
 
     def get_present_head_joint_positions(
         self,
@@ -474,12 +534,33 @@ class RobotBackend(Backend):
         """
         return np.array(self.get_all_joint_positions()[1])
 
-    def get_imu_data(self) -> dict[str, list[float] | float] | None:
-        """Get current IMU data (accelerometer, gyroscope, quaternion, temperature).
+    def get_imu_data(self) -> ImuDataMsg | None:
+        """Return the latest IMU reading cached by the control loop.
 
         Returns:
-            dict with 'accelerometer', 'gyroscope', 'quaternion', and 'temperature' keys,
-            or None if IMU is not available.
+            An ImuDataMsg, or None if the IMU is missing or the cache is
+            older than ``IMU_CACHE_FRESH_S``.
+
+        """
+        cached = self._last_imu
+        if cached is None:
+            return None
+        msg, ts = cached
+        if time.monotonic() - ts > self.IMU_CACHE_FRESH_S:
+            return None
+        return msg
+
+    def _read_imu(self) -> ImuDataMsg | None:
+        """Read the BMI088 directly. Control-loop only.
+
+        The loop must stay the sensor's only reader: `get_quat(dt)`
+        integrates the orientation filter with a fixed loop period, so an
+        on-demand read would both race the i2c conversation and inject a
+        spurious integration step. Everyone else reads the `_last_imu`
+        cache through `get_imu_data`.
+
+        Returns:
+            An ImuDataMsg, or None if IMU is not available.
 
         """
         if self.bmi088 is None:
@@ -492,20 +573,26 @@ class RobotBackend(Backend):
             # Read gyroscope (returns tuple of x, y, z in rad/s)
             gyro_x, gyro_y, gyro_z = self.bmi088.read_gyroscope(deg_per_s=False)
 
-            # Get quaternion orientation (dt = control loop period)
+            # Get quaternion orientation (dt = control loop period).
+            # Reuse the readings above: the filter normalizes accel, gyro is rad/s.
             dt = 1.0 / self.control_loop_frequency  # 0.02 seconds at 50Hz
-            quat = self.bmi088.get_quat(dt)
+            quat = self.bmi088.get_quat(
+                dt, acc=(accel_x, accel_y, accel_z), gyr=(gyro_x, gyro_y, gyro_z)
+            )
 
-            # Read temperature in Celsius
-            temperature = self.bmi088.read_temperature()
+            # Read temperature in Celsius, at most once a second
+            now = time.monotonic()
+            if self._imu_temperature is None or now - self._imu_temperature[1] >= 1.0:
+                self._imu_temperature = (self.bmi088.read_temperature(), now)
+            temperature = self._imu_temperature[0]
 
             # Convert all numpy types to native Python floats for JSON serialization
-            return {
-                "accelerometer": [float(accel_x), float(accel_y), float(accel_z)],
-                "gyroscope": [float(gyro_x), float(gyro_y), float(gyro_z)],
-                "quaternion": [float(q) for q in quat],
-                "temperature": float(temperature),
-            }
+            return ImuDataMsg(
+                accelerometer=[float(accel_x), float(accel_y), float(accel_z)],
+                gyroscope=[float(gyro_x), float(gyro_y), float(gyro_z)],
+                quaternion=[float(q) for q in quat],
+                temperature=float(temperature),
+            )
         except Exception as e:
             self.logger.error(f"Error reading IMU data: {e}")
             return None
@@ -544,9 +631,21 @@ class RobotBackend(Backend):
 
     def set_motor_control_mode(self, mode: MotorControlMode) -> None:
         """Set the motor control mode."""
-        # Check if the mode is already set
-        if mode == self.motor_control_mode:
+        # Check if the mode is already set. A pending per-motor override means
+        # the stored mode no longer describes the hardware, so re-apply it even
+        # when it looks unchanged - that re-torques the motors an app detorqued
+        # individually.
+        if mode == self.motor_control_mode and not self._partial_torque_override:
             return
+        # Reject before touching state, so a pending override survives.
+        if (
+            mode == MotorControlMode.GravityCompensation
+            and self.kinematics_engine != "Placo"
+        ):
+            raise ValueError(
+                "Gravity compensation requires the Placo kinematics engine."
+            )
+        self._partial_torque_override = False
 
         if mode == MotorControlMode.Enabled:
             if self.motor_control_mode == MotorControlMode.GravityCompensation:
@@ -563,11 +662,6 @@ class RobotBackend(Backend):
             self.disable_motors()
 
         elif mode == MotorControlMode.GravityCompensation:
-            if self.kinematics_engine != "Placo":
-                raise RuntimeError(
-                    "Gravity compensation mode is only supported with the Placo kinematics engine."
-                )
-
             self.disable_motors()
             self.set_head_operation_mode(0)
             self.set_antennas_operation_mode(0)
@@ -594,6 +688,10 @@ class RobotBackend(Backend):
             self.c.enable_torque_on_ids(ids_int)
         else:
             self.c.disable_torque_on_ids(ids_int)
+
+        # Either direction leaves a subset in a state the global mode doesn't
+        # know about, so both must force the next mode set to re-apply.
+        self._partial_torque_override = True
 
     def _infer_control_mode(self) -> MotorControlMode:
         assert self.c is not None, "Motor controller not initialized or already closed."
@@ -677,14 +775,3 @@ class RobotBackend(Backend):
 
         result: bytes = bytes(self.c.write_raw_packet(packet))
         return result
-
-
-@dataclass
-class RobotBackendStatus:
-    """Status of the Robot Backend."""
-
-    ready: bool
-    motor_control_mode: MotorControlMode
-    last_alive: float | None
-    control_loop_stats: dict[str, Any]
-    error: str | None = None

@@ -6,28 +6,30 @@ It includes methods for running the simulation, getting joint positions, and con
 
 """
 
-import json
 import logging
 import time
-from dataclasses import dataclass
 from importlib.resources import files
 from threading import Thread
 from typing import Annotated, Any
 
-import log_throttling
 import mujoco
 import mujoco.viewer
 import numpy as np
 import numpy.typing as npt
 
 import reachy_mini
+from reachy_mini.io.protocol import (
+    HeadPoseMsg,
+    JointPositionsMsg,
+    MotorControlMode,
+    MujocoBackendStatus,
+)
 from reachy_mini.media.gstreamer_udp_camera import GStreamerUDPCamera
 
-from ..abstract import Backend, MotorControlMode
+from ..abstract import Backend
 from .utils import (
     get_actuator_names,
     get_joint_addr_from_name,
-    get_joint_id_from_name,
 )
 
 CAMERA_REACHY = "eye_camera"
@@ -86,7 +88,6 @@ class MujocoBackend(Backend):
         self.model.opt.timestep = 0.002  # s, simulation timestep, 500hz
         self.decimation = 10  # -> 50hz control loop
         self.rendering_timestep = 0.04  # s, rendering loop # 25Hz
-        self.streaming_timestep = 0.04  # s, streaming loop # 25Hz
 
         self.head_site_id = mujoco.mj_name2id(
             self.model,
@@ -98,9 +99,6 @@ class MujocoBackend(Backend):
 
         self.joint_names = get_actuator_names(self.model)
 
-        self.joint_ids = [
-            get_joint_id_from_name(self.model, n) for n in self.joint_names
-        ]
         self.joint_qpos_addr = [
             get_joint_addr_from_name(self.model, n) for n in self.joint_names
         ]
@@ -246,9 +244,7 @@ class MujocoBackend(Backend):
                             self.target_head_pose, self.target_body_yaw
                         )
                     except ValueError as e:
-                        log_throttling.by_time(self.logger, interval=0.5).warning(
-                            f"IK error: {e}"
-                        )
+                        self._log_ik_error(e)
 
                 if self.target_head_joint_positions is not None:
                     self.data.ctrl[:7] = self.target_head_joint_positions
@@ -261,19 +257,15 @@ class MujocoBackend(Backend):
                 ):
                     if not self.is_shutting_down:
                         self.joint_positions_publisher.put(
-                            json.dumps(
-                                {
-                                    "head_joint_positions": self.current_head_joint_positions.tolist(),
-                                    "antennas_joint_positions": self.current_antenna_joint_positions.tolist(),
-                                }
-                            ).encode("utf-8")
+                            JointPositionsMsg(
+                                head_joint_positions=self.current_head_joint_positions.tolist(),
+                                antennas_joint_positions=self.current_antenna_joint_positions.tolist(),
+                            )
                         )
                         self.pose_publisher.put(
-                            json.dumps(
-                                {
-                                    "head_pose": self.get_present_head_pose().tolist(),
-                                }
-                            ).encode("utf-8")
+                            HeadPoseMsg(
+                                head_pose=self.get_present_head_pose().tolist(),
+                            )
                         )
                     self.ready.set()
 
@@ -345,14 +337,3 @@ class MujocoBackend(Backend):
     def set_motor_torque_ids(self, ids: list[str], on: bool) -> None:
         """Set the motor torque state for specific motor names."""
         pass
-
-
-@dataclass
-class MujocoBackendStatus:
-    """Dataclass to represent the status of the Mujoco backend.
-
-    Empty for now, as the Mujoco backend does not have a specific status to report.
-    """
-
-    motor_control_mode: MotorControlMode
-    error: str | None = None

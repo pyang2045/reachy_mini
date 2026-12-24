@@ -26,9 +26,11 @@ with ReachyMini() as mini:
 ## 🚀 Get Started
 * **[Installation](installation.md)**: 5 minutes to set up your computer
 * **[Quickstart Guide](quickstart.md)**: Run your first behavior on Reachy Mini
-* **[Python SDK](python-sdk.md)**: Learn to move, see, speak, and hear.
+* **[JavaScript SDK & Web Apps](javascript-sdk.md)**: Build browser apps that drive the robot over WebRTC — the easiest way to share your apps.
+* **[Building & Publishing Apps](apps.md)**: Create, test, publish, and debug Reachy Mini apps.
 * **[AI Integrations](integration.md)**: Connect LLMs, build Apps, and publish to Hugging Face.
 * **[Core Concepts](core-concept.md)**: Architecture, coordinate systems, and safety limits.
+* **[Python SDK](python-sdk.md)**: Full robot control from Python — scripts, control loops, and on-robot code.
 
 ## 📂 Code Examples
 
@@ -40,7 +42,7 @@ We provide a collection of ready-to-run scripts to help you understand how to us
 
 Using an AI coding agent (Claude Code, Codex, Copilot, etc.)? You can start building apps right away. Paste this prompt to your agent:
 
-> *I'd like to create a Reachy Mini app. Start by reading https://github.com/pollen-robotics/reachy_mini/blob/develop/AGENTS.md*
+> *I'd like to create a Reachy Mini app. Start by reading https://github.com/pollen-robotics/reachy_mini/blob/main/AGENTS.md*
 
 This [**AGENTS.md**](../../AGENTS.md) guide gives AI agents everything they need: SDK patterns, best practices, example apps, and step-by-step skills.
 

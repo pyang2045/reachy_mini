@@ -1,5 +1,7 @@
 # Python SDK Reference
 
+> **Heads up:** The Python and **[JavaScript](javascript-sdk.md)** SDKs both give you full control of the robot — they simply target different audiences. If you want to build apps that are easy to share (zero-install, open a link in a browser), the JavaScript/Web path is usually the better fit. The Python SDK shines for scripting, control loops, and code running directly on the robot.
+
 > **💡 Reminder:** The SDK now auto-detects whether it should connect over USB/localhost or over the network, so `ReachyMini()` works out of the box. You can still force a mode with `ReachyMini(connection_mode="localhost_only" | "network")` if needed.
 
 ## Movement
@@ -44,6 +46,21 @@ with ReachyMini(media_backend="default") as mini:
 ```
 The returned frame is a numpy array with shape `(height, width, 3)` and data type `uint8`.
 
+### Head Tracking 👀
+
+The daemon can track the closest face and turn the head to follow it (aiming at the lower third of the face). Detection runs inside the daemon.
+
+```python
+from reachy_mini import ReachyMini
+
+with ReachyMini() as mini:
+    mini.start_head_tracking()
+    face = mini.get_tracked_face()  # detected, x, y in [-1, 1], roll
+    mini.stop_head_tracking()
+```
+
+`start_head_tracking(weight=...)` blends tracking with application motion: `1.0` lets tracking own the head, `0.0` pauses detection (freeing the head and CPU) without stopping the tracker, so applications can toggle it cheaply per turn. See the [Head Tracking example](../examples/head_tracking.md).
+
 ### IMU 🧭
 
 > ⚠️ The IMU is only available with the wireless version of Reachy Mini
@@ -57,6 +74,14 @@ with ReachyMini() as mini:
     quat_w, quat_x, quat_y, quat_z = imu_data["quaternion"] # (w, x, y, z)
     temperature = imu_data["temperature"] # (°C)
 
+```
+
+The first `mini.imu` read subscribes your app to the 50 Hz IMU stream (it waits up to 0.5 s for a first sample), and the stream stays on until the app disconnects. Use `mini.imu` when you read the IMU continuously. For an occasional reading, ask the daemon instead, which keeps the stream off:
+
+```python
+import requests
+
+imu_data = requests.get("http://localhost:8000/api/state/imu").json()  # None on a Lite
 ```
 
 
@@ -106,17 +131,14 @@ In both cases, the channels and samplerate information can be reliably retrieved
 
 Choose the appropriate media backend based on your Reachy Mini version and requirements:
 
-**Reachy Mini Lite:**
-- `media_backend="default"` - Uses OpenCV for camera and Sounddevice for audio (recommended for most users)
-- `media_backend="gstreamer"` - Uses GStreamer for both camera and audio ([installation required](gstreamer-installation.md))
+- `media_backend="default"` - Auto-detects the best backend: LOCAL when running on the same machine as the daemon, WEBRTC when remote (recommended for most users).
+- `media_backend="local"` - Forces the LOCAL backend (GStreamer IPC camera + GStreamer audio). Use when running on the same machine as the daemon.
+- `media_backend="webrtc"` - Forces the WEBRTC backend. The daemon streams H.264 video and Opus audio over WebRTC to the client.
+- `media_backend="no_media"` - Deactivates the media manager and tells the daemon to release camera and audio hardware. Use this when you need direct access via OpenCV, sounddevice, or any other external library. The hardware is automatically re-acquired when the context manager exits. See [Media Architecture - Disabling Media](media-architecture.md#disabling-media--direct-hardware-access) and the [Custom Media Manager](../examples/custom_media_manager.md) example.
 
-**Reachy Mini Wireless:**
-- **Local execution** (running on the robot with SSH): Automatically uses `"gstreamer"`
-- **Remote execution** (controlling from your computer): Automatically uses `"webrtc"`. With this backend, GStreamer runs locally on the Raspberry Pi, and streams both audio and video on the remote computer using WebRTC.
+> **💡 Tip:** For most setups, the backend is automatically selected based on whether you're running locally or remotely. No need to specify the `media_backend` value!
 
-> **💡 Tip:** For wireless setups, the backend is automatically selected based on whether you're running locally or remotely. No need to specify the `media_backend` value !
-
-> **💡 Tip:** For wireless setups, the WebRTC backend is requires a specific installation see [gstreamer-installation.md](gstreamer-installation.md). For now only the Linux platform is supported as a client. Other platforms (Windows, macOS) will be supported in [future releases](https://github.com/pollen-robotics/reachy_mini/issues/572).
+> **💡 Tip:** The WebRTC backend requires GStreamer to be installed on the client machine. See [GStreamer Installation](gstreamer-installation.md). It ships as Python wheels on macOS and Windows, so it works out of the box there; Linux requires a manual installation.
 
 ## Recording Moves
 You can record a motion by moving the robot (compliant mode) or sending commands, and save it for later replay.

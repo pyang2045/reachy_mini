@@ -1,9 +1,7 @@
 """IO module."""
 
-from .zenoh_client import ZenohClient
-from .zenoh_server import ZenohServer
+from .ws_client import WSClient
 
 __all__ = [
-    "ZenohClient",
-    "ZenohServer",
+    "WSClient",
 ]

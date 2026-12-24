@@ -2,9 +2,11 @@
 
 import asyncio
 import logging
+import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -28,8 +30,8 @@ def _is_windows() -> bool:
 def _should_use_separate_venvs(
     wireless_version: bool = False, desktop_app_daemon: bool = False
 ) -> bool:
-    """Determine if we should use separate venvs based on version flags."""
-    # Use separate venvs for desktop (one per app) and wireless (shared apps venv)
+    """Determine if we should use a shared apps_venv (separate from the daemon env)."""
+    # Both desktop and wireless use a shared apps_venv for all apps
     return desktop_app_daemon or wireless_version
 
 
@@ -58,16 +60,10 @@ def _get_app_venv_path(
 ) -> Path:
     """Get the venv path for a given app (sibling to current venv).
 
-    On wireless: returns a shared 'apps_venv' for all apps
-    On desktop: returns a separate venv per app '{app_name}_venv'
+    Both wireless and desktop use a shared 'apps_venv' for all apps.
     """
     parent_dir = _get_venv_parent_dir()
-    if wireless_version and not desktop_app_daemon:
-        # Wireless: shared venv for all apps
-        return parent_dir / "apps_venv"
-    else:
-        # Desktop: separate venv per app
-        return parent_dir / f"{app_name}_venv"
+    return parent_dir / "apps_venv"
 
 
 def _get_app_python(
@@ -158,6 +154,54 @@ def get_app_python(
         return Path(sys.executable)
 
 
+def _find_app_main_file(
+    app_name: str,
+    wireless_version: bool = False,
+    desktop_app_daemon: bool = False,
+) -> Path | None:
+    """Locate an app's ``main.py`` without importing it.
+
+    Tries the app venv's ``site-packages/<app>/main.py`` first (a regular
+    copy install, no subprocess). For an **editable** (``-e``) install there is
+    no physical ``main.py`` under site-packages (the ``.pth`` redirects imports
+    to the source tree), so we resolve the package origin with the app's **own**
+    python (``get_app_python`` — the ``apps_venv`` interpreter on wireless /
+    desktop, ``sys.executable`` in SDK mode). Doing it out-of-process is what
+    makes editable installs work in a *separate* venv: the daemon interpreter
+    can't ``find_spec`` an app it can't import. Same subprocess idiom as
+    ``check_and_sync_apps_venv_sdk``; bounded and fail-open to ``None``.
+    """
+    site_packages = _get_app_site_packages(
+        app_name, wireless_version, desktop_app_daemon
+    )
+    if site_packages and site_packages.exists():
+        main_file = site_packages / app_name / "main.py"
+        if main_file.exists():
+            return main_file
+
+    app_python = get_app_python(app_name, wireless_version, desktop_app_daemon)
+    try:
+        result = subprocess.run(
+            [
+                str(app_python),
+                "-c",
+                f"import importlib.util as u; s = u.find_spec({app_name!r}); "
+                f"print((s.origin or '') if s else '')",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    origin = result.stdout.strip()
+    if origin:
+        main_file = Path(origin).parent / "main.py"
+        if main_file.exists():
+            return main_file
+    return None
+
+
 def _get_custom_app_url_from_file(
     app_name: str,
     wireless_version: bool = False,
@@ -168,17 +212,8 @@ def _get_custom_app_url_from_file(
     This is much faster than subprocess and avoids sys.path pollution.
     Looks for patterns like: custom_app_url: str | None = "http://..."
     """
-    site_packages = _get_app_site_packages(
-        app_name, wireless_version, desktop_app_daemon
-    )
-    if not site_packages or not site_packages.exists():
-        return None
-
-    # Try to find main.py in the app's package directory
-    app_dir = site_packages / app_name
-    main_file = app_dir / "main.py"
-
-    if not main_file.exists():
+    main_file = _find_app_main_file(app_name, wireless_version, desktop_app_daemon)
+    if main_file is None:
         return None
 
     try:
@@ -205,96 +240,53 @@ async def _list_apps_from_separate_venvs(
     wireless_version: bool = False,
     desktop_app_daemon: bool = False,
 ) -> list[AppInfo]:
-    """List apps by scanning sibling venv directories or shared venv entry points."""
+    """List apps from the shared apps_venv entry points."""
     parent_dir = _get_venv_parent_dir()
     if not parent_dir.exists():
         return []
 
-    if wireless_version and not desktop_app_daemon:
-        # Wireless: list apps from shared venv's entry points using subprocess
-        apps_venv = parent_dir / "apps_venv"
-        if not apps_venv.exists():
+    apps_venv = parent_dir / "apps_venv"
+    if not apps_venv.exists():
+        return []
+
+    # Get Python executable from the apps_venv
+    python_path = _get_app_python("dummy", wireless_version, desktop_app_daemon)
+    if not python_path.exists():
+        return []
+
+    # Use subprocess to list entry points from the apps_venv environment
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            [
+                str(python_path),
+                "-c",
+                "from importlib.metadata import entry_points; "
+                "eps = entry_points(group='reachy_mini_apps'); "
+                "print('\\n'.join(ep.name for ep in eps))",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
             return []
 
-        # Get Python executable from the apps_venv
-        python_path = _get_app_python("dummy", wireless_version, desktop_app_daemon)
-        if not python_path.exists():
-            return []
-
-        # Use subprocess to list entry points from the apps_venv environment
-        import subprocess
-
-        try:
-            result = subprocess.run(
-                [
-                    str(python_path),
-                    "-c",
-                    "from importlib.metadata import entry_points; "
-                    "eps = entry_points(group='reachy_mini_apps'); "
-                    "print('\\n'.join(ep.name for ep in eps))",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode != 0:
-                return []
-
-            app_names = [
-                name.strip()
-                for name in result.stdout.strip().split("\n")
-                if name.strip()
-            ]
-            apps = []
-            for app_name in app_names:
-                custom_app_url = _get_custom_app_url_from_file(
-                    app_name, wireless_version, desktop_app_daemon
-                )
-                # Load saved metadata (e.g., private flag)
-                metadata = _load_app_metadata(app_name)
-                # Merge with current extra data
-                extra_data = {
-                    "custom_app_url": custom_app_url,
-                    "venv_path": str(apps_venv),
-                }
-                extra_data.update(metadata)
-
-                apps.append(
-                    AppInfo(
-                        name=app_name,
-                        source_kind=SourceKind.INSTALLED,
-                        extra=extra_data,
-                    )
-                )
-            return apps
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            return []
-    else:
-        # Desktop: scan for per-app venv directories
+        app_names = [
+            name.strip() for name in result.stdout.strip().split("\n") if name.strip()
+        ]
         apps = []
-        for venv_path in parent_dir.iterdir():
-            if not venv_path.is_dir() or not venv_path.name.endswith("_venv"):
-                continue
-
-            # Skip the shared wireless apps_venv directory
-            if venv_path.name == "apps_venv":
-                continue
-
-            # Extract app name from venv directory name
-            app_name = venv_path.name[: -len("_venv")]
-
-            # Get custom_app_url by reading the main.py file (fast, no sys.path pollution)
-            # This ensures the settings icon appears in the dashboard listing
+        for app_name in app_names:
             custom_app_url = _get_custom_app_url_from_file(
                 app_name, wireless_version, desktop_app_daemon
             )
-
             # Load saved metadata (e.g., private flag)
             metadata = _load_app_metadata(app_name)
             # Merge with current extra data
             extra_data = {
                 "custom_app_url": custom_app_url,
-                "venv_path": str(venv_path),
+                "venv_path": str(apps_venv),
             }
             extra_data.update(metadata)
 
@@ -305,8 +297,9 @@ async def _list_apps_from_separate_venvs(
                     extra=extra_data,
                 )
             )
-
         return apps
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return []
 
 
 async def _list_apps_from_entry_points() -> list[AppInfo]:
@@ -428,7 +421,7 @@ def _find_metadata_for_entry_point(ep_name: str) -> dict:  # type: ignore
                 return file_metadata  # type: ignore
 
             # Check 2: Entry point name appears in siblings (package structure)
-            siblings = file_metadata.get("siblings", [])
+            siblings = file_metadata.get("siblings") or []
             for sibling in siblings:
                 rfilename = sibling.get("rfilename", "")
                 # Check if entry point package folder exists in siblings
@@ -471,7 +464,8 @@ async def install_package(
         logger: Logger for progress output.
         wireless_version: Whether running on wireless version.
         desktop_app_daemon: Whether running as desktop app daemon.
-        force_reinstall: If True, force reinstall even if already installed (for updates).
+        force_reinstall: If True, reinstall the app even if already installed
+            (for updates). With uv its dependencies are left as they are.
 
     """
     # Check if uv is available
@@ -481,6 +475,11 @@ async def install_package(
             "uv is not installed. Falling back to pip. "
             "Install uv for faster installs: pip install uv"
         )
+
+    # Metadata persisted next to the install. The catalog no longer carries the
+    # space's file list ("siblings"), so it is filled in from the space itself
+    # below; _find_metadata_for_entry_point relies on it.
+    metadata = dict(app.extra)
 
     if app.source_kind == SourceKind.HF_SPACE:
         # Use huggingface_hub to download the repo (handles LFS automatically)
@@ -496,7 +495,7 @@ async def install_package(
 
         # Check if this is a private space installation
         is_private = app.extra.get("private", False)
-        token = None
+        token: str | bool | None = False
 
         if is_private:
             # Get token for private spaces
@@ -525,6 +524,10 @@ async def install_package(
                         repo_id=repo_id, repo_type="space", token=token
                     )
                     logger.info(f"Files available in space: {', '.join(files_in_repo)}")
+                    if not metadata.get("siblings"):
+                        metadata["siblings"] = [
+                            {"rfilename": name} for name in files_in_repo
+                        ]
                 except Exception as list_error:
                     logger.warning(f"Could not list files in space: {list_error}")
             except Exception as verify_error:
@@ -541,6 +544,12 @@ async def install_package(
 
             # Download the space
             logger.info("Attempting to download all files from space...")
+
+            # On Windows, snapshot_download may attempt symlinks and fail
+            # HF_HUB_DISABLE_SYMLINKS prevents this
+            if _is_windows():
+                os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1"
+
             # For private spaces, we need to be careful about missing files like .gitattributes
             # snapshot_download can fail on 404 for optional git metadata files
             target = await asyncio.to_thread(
@@ -552,13 +561,10 @@ async def install_package(
                     ".gitattributes",
                     ".gitignore",
                 ],  # Skip git metadata that may 404
-                allow_patterns=None,  # Download all other files
             )
             logger.info(f"Downloaded to: {target}")
 
             # Check what files were downloaded to help with debugging
-            import os
-
             downloaded_files = []
             for root, dirs, files in os.walk(target):
                 for file in files:
@@ -601,65 +607,21 @@ async def install_package(
         raise ValueError(f"Cannot install app from source kind '{app.source_kind}'")
 
     if _should_use_separate_venvs(wireless_version, desktop_app_daemon):
-        # Create separate venv for this app
+        # Install into the shared apps_venv
         app_name = app.name
         venv_path = _get_app_venv_path(app_name, wireless_version, desktop_app_daemon)
-        success = False
 
-        # On wireless, only create venv if it doesn't exist (shared across apps)
-        venv_exists = venv_path.exists()
-        if venv_exists and not (wireless_version and not desktop_app_daemon):
-            # Desktop: remove existing per-app venv
-            logger.info(f"Removing existing venv at {venv_path}")
-            shutil.rmtree(venv_path)
-            venv_exists = False
+        # Shared venv: only create if it doesn't exist
+        if not venv_path.exists():
+            logger.info(f"Creating shared apps_venv at {venv_path}")
+            ret = await running_command(
+                [sys.executable, "-m", "venv", str(venv_path)], logger=logger
+            )
+            if ret != 0:
+                return ret
 
-        try:
-            # Create venv if needed
-            if not venv_exists:
-                logger.info(f"Creating venv for '{app_name}' at {venv_path}")
-                ret = await running_command(
-                    [sys.executable, "-m", "venv", str(venv_path)], logger=logger
-                )
-                if ret != 0:
-                    return ret
-
-                # On wireless, pre-install reachy-mini with gstreamer support
-                if wireless_version and not desktop_app_daemon:
-                    logger.info(
-                        "Pre-installing reachy-mini with gstreamer support in apps_venv"
-                    )
-                    python_path = _get_app_python(
-                        app_name, wireless_version, desktop_app_daemon
-                    )
-
-                    if use_uv:
-                        install_cmd = [
-                            "uv",
-                            "pip",
-                            "install",
-                            "--python",
-                            str(python_path),
-                            "reachy-mini",
-                        ]
-                    else:
-                        install_cmd = [
-                            str(python_path),
-                            "-m",
-                            "pip",
-                            "install",
-                            "reachy-mini",
-                        ]
-
-                    ret = await running_command(install_cmd, logger=logger)
-                    if ret != 0:
-                        logger.warning(
-                            "Failed to pre-install reachy-mini, continuing anyway"
-                        )
-            else:
-                logger.info(f"Using existing shared venv at {venv_path}")
-
-            # Install package in the venv
+            # Pre-install reachy-mini in the shared apps_venv
+            logger.info("Pre-installing reachy-mini in apps_venv")
             python_path = _get_app_python(
                 app_name, wireless_version, desktop_app_daemon
             )
@@ -671,45 +633,66 @@ async def install_package(
                     "install",
                     "--python",
                     str(python_path),
+                    "reachy-mini",
                 ]
-                if force_reinstall:
-                    install_cmd.append("--force-reinstall")
-                install_cmd.append(target)
             else:
-                install_cmd = [str(python_path), "-m", "pip", "install"]
-                if force_reinstall:
-                    install_cmd.append("--force-reinstall")
-                install_cmd.append(target)
+                install_cmd = [
+                    str(python_path),
+                    "-m",
+                    "pip",
+                    "install",
+                    "reachy-mini",
+                ]
 
             ret = await running_command(install_cmd, logger=logger)
-
             if ret != 0:
-                return ret
+                logger.warning("Failed to pre-install reachy-mini, continuing anyway")
+        else:
+            logger.info(f"Using existing shared venv at {venv_path}")
 
-            logger.info(f"Successfully installed '{app_name}' in {venv_path}")
-            success = True
+        # Install package in the venv
+        python_path = _get_app_python(app_name, wireless_version, desktop_app_daemon)
 
-            # Save app metadata (e.g., private flag)
-            if app.extra:
-                _save_app_metadata(app_name, app.extra)
-                logger.info(f"Saved metadata for '{app_name}': {app.extra}")
+        if use_uv:
+            install_cmd = [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(python_path),
+            ]
+            if force_reinstall:
+                # Only the app: --force-reinstall re-resolves every dep from the
+                # index, swapping the venv's reachy-mini for the latest stable.
+                install_cmd += ["--reinstall-package", app.name]
+            install_cmd.append(target)
+        else:
+            install_cmd = [str(python_path), "-m", "pip", "install"]
+            if force_reinstall:
+                # shortcut: pip has no per-package reinstall, so deps are
+                # re-resolved too; only hit when uv is missing.
+                install_cmd.append("--force-reinstall")
+            install_cmd.append(target)
 
-            return 0
-        finally:
-            # Clean up broken venv on any failure (but not shared wireless venv)
-            if (
-                not success
-                and venv_path.exists()
-                and not (wireless_version and not desktop_app_daemon)
-            ):
-                logger.warning(f"Installation failed, cleaning up {venv_path}")
-                shutil.rmtree(venv_path)
+        ret = await running_command(install_cmd, logger=logger)
+
+        if ret != 0:
+            return ret
+
+        logger.info(f"Successfully installed '{app_name}' in {venv_path}")
+
+        # Save app metadata (e.g., private flag)
+        if metadata:
+            _save_app_metadata(app_name, metadata)
+            logger.info(f"Saved metadata for '{app_name}': {metadata}")
+
+        return 0
     else:
         # Original behavior: install into current environment
         if use_uv:
             install_cmd = ["uv", "pip", "install", "--python", sys.executable]
             if force_reinstall:
-                install_cmd.append("--force-reinstall")
+                install_cmd += ["--reinstall-package", app.name]
             install_cmd.append(target)
         else:
             install_cmd = [sys.executable, "-m", "pip", "install"]
@@ -719,11 +702,11 @@ async def install_package(
 
         ret = await running_command(install_cmd, logger=logger)
 
-        if ret == 0 and app.extra:
+        if ret == 0 and metadata:
             # Save app metadata so we can match by extra.id later
             # Use the space name (app.name) as the key
-            _save_app_metadata(app.name, app.extra)
-            logger.info(f"Saved metadata for '{app.name}': {app.extra}")
+            _save_app_metadata(app.name, metadata)
+            logger.info(f"Saved metadata for '{app.name}': {metadata}")
 
         return ret
 
@@ -774,49 +757,38 @@ async def uninstall_package(
         if not venv_path.exists():
             raise ValueError(f"Cannot uninstall app '{app_name}': it is not installed")
 
-        if wireless_version and not desktop_app_daemon:
-            # Wireless: shared venv, just uninstall the package
-            logger.info(f"Uninstalling '{app_name}' from shared venv at {venv_path}")
-            python_path = _get_app_python(
-                app_name, wireless_version, desktop_app_daemon
-            )
+        # Shared venv: just uninstall the package, preserve the venv
+        logger.info(f"Uninstalling '{app_name}' from shared venv at {venv_path}")
+        python_path = _get_app_python(app_name, wireless_version, desktop_app_daemon)
 
-            # Check if uv is available
-            use_uv = _check_uv_available()
+        # Check if uv is available
+        use_uv = _check_uv_available()
 
-            if use_uv:
-                uninstall_cmd = [
-                    "uv",
-                    "pip",
-                    "uninstall",
-                    "--python",
-                    str(python_path),
-                    app_name,
-                ]
-            else:
-                uninstall_cmd = [
-                    str(python_path),
-                    "-m",
-                    "pip",
-                    "uninstall",
-                    "-y",
-                    app_name,
-                ]
-
-            ret = await running_command(uninstall_cmd, logger=logger)
-            if ret == 0:
-                logger.info(f"Successfully uninstalled '{app_name}'")
-                # Delete app metadata
-                _delete_app_metadata(app_name)
-            return ret
+        if use_uv:
+            uninstall_cmd = [
+                "uv",
+                "pip",
+                "uninstall",
+                "--python",
+                str(python_path),
+                app_name,
+            ]
         else:
-            # Desktop: remove the entire per-app venv directory
-            logger.info(f"Removing venv for '{app_name}' at {venv_path}")
-            shutil.rmtree(venv_path)
+            uninstall_cmd = [
+                str(python_path),
+                "-m",
+                "pip",
+                "uninstall",
+                "-y",
+                app_name,
+            ]
+
+        ret = await running_command(uninstall_cmd, logger=logger)
+        if ret == 0:
             logger.info(f"Successfully uninstalled '{app_name}'")
             # Delete app metadata
             _delete_app_metadata(app_name)
-            return 0
+        return ret
     else:
         existing_apps = await list_available_apps()
         if app_name not in [app.name for app in existing_apps]:

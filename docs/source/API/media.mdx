@@ -11,8 +11,6 @@
 
 [[autodoc]] reachy_mini.media.audio_gstreamer.GStreamerAudio
 
-<!-- [[autodoc]] reachy_mini.media.audio_sounddevice.SoundDeviceAudio -->
-
 ### Audio Utils Functions
 
 [[autodoc]] reachy_mini.media.audio_utils.get_respeaker_card_number
@@ -33,17 +31,19 @@
 
 ## Camera
 
-[[autodoc]] reachy_mini.media.camera_base.CameraBase
-
-[[autodoc]] reachy_mini.media.camera_opencv.OpenCVCamera
-
 [[autodoc]] reachy_mini.media.camera_gstreamer.GStreamerCamera
 
 ### Camera Utils Functions
 
-[[autodoc]] reachy_mini.media.camera_utils.find_camera
+[[autodoc]] reachy_mini.media.camera_utils.undistort_points
 
-[[autodoc]] reachy_mini.media.camera_utils.find_camera_by_vid_pid
+[[autodoc]] reachy_mini.media.camera_utils.intrinsics_for_resolution
+
+[[autodoc]] reachy_mini.media.camera_utils.intrinsics_for_crop
+
+[[autodoc]] reachy_mini.media.camera_utils.intrinsics_to_calibration_frame
+
+[[autodoc]] reachy_mini.media.camera_utils.default_crop
 
 ### Camera Constants
 
@@ -67,4 +67,4 @@
 
 [[autodoc]] reachy_mini.media.webrtc_client_gstreamer.GstWebRTCClient
 
-[[autodoc]] reachy_mini.media.webrtc_daemon.GstWebRTC
+[[autodoc]] reachy_mini.media.media_server.GstMediaServer

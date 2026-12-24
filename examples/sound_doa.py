@@ -21,10 +21,14 @@ def main() -> None:
     with ReachyMini(log_level="DEBUG", automatic_body_yaw=True) as mini:
         # Get the robot IP address
         robot_ip = "localhost"
-        if mini.client.get_status()["wireless_version"]:
-            robot_ip = mini.client.get_status()["wlan_ip"]
+        status = mini.client.get_status()
+        if status.wireless_version and status.wlan_ip:
+            robot_ip = status.wlan_ip
 
         doa_url = f"http://{robot_ip}:8000/api/state/doa"
+        # One reused connection: a fresh handshake per poll times out over
+        # Wi-Fi contended by the WebRTC audio stream.
+        session = requests.Session()
 
         last_doa = -1
         THRESHOLD = 0.004  # ~2 degrees
@@ -32,7 +36,7 @@ def main() -> None:
         while True:
             # Get DoA from FastAPI endpoint
             try:
-                response = requests.get(doa_url, timeout=1.0)
+                response = session.get(doa_url, timeout=3.0)
                 response.raise_for_status()
                 doa_data = response.json()
 

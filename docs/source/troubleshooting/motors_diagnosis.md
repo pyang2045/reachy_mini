@@ -4,27 +4,10 @@ This document provides a guide to diagnose and troubleshoot common issues relate
 
 ## Reachy Mini Testbench app
 To help diagnose motor issues, we have developed the [Reachy Mini Testbench app](https://huggingface.co/spaces/pollen-robotics/reachy_mini_testbench). This app allows you to test individual motors, check their status, and identify potential problems.
-You need to install this app on the robot before using it. If you have a lite version, you will need to run the daemon without autostart in a terminal and access the dashboard, as explained below:
-<details>
-<summary>Instructions for Lite version</summary>
 
-- _Virtual Environment:_ Ensure you are running inside your virtual environment (`.venv`, `reachy_mini_env`,...).
-- _SDK Update:_ Ensure you have the latest version.
-    With `pip`, run :
-    ```bash
-    pip install -U reachy-mini
-    ```
-    With `uv`, run :
-    ```bash
-    uv pip install -U reachy-mini
-    ```
+You need to install this app using Reachy Mini Control before using it (refer to the [installation guide](https://huggingface.co/docs/reachy_mini/platforms/reachy_mini/usage#2-installation)).
 
-- _Daemon:_ Run the daemon `reachy-mini-daemon --no-autostart`
-- _Access Dashboard:_ Open your web browser and go to `http://localhost:8000/`.  
-There, you can find the Testbench app in the "Apps" section, install it then run it.
-
-
-</details>
+![Reachy Mini Testbench app](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/control-app-testbench.png)
 
 ## Motors typical troubleshooting process
 If you have any of the following symptoms, please follow the diagnosis steps below.
@@ -38,30 +21,39 @@ If you have any of the following symptoms, please follow the diagnosis steps bel
 - Open the Reachy Mini Testbench app.
 - Do a motor scan by clicking on the "Scan Motors" button.
 
+> Note: the testbench app has two different interfaces depending on the daemon is running or not.  
+> To scan and debug the motors, you need to stop the daemon first.
+> To turn off the daemon, go in the settings of the desktop app and turn off "motor backend" before running the testbench app.
+> ![daemon_off](/docs/assets/daemon_off.png)  
+
 ### Possible outcomes
 
 **1. All motors are detected:**  
 Then all the motors are physically connected and working.
 
-![All_motors_detected](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/all_motors_found.png) 
+![All_motors_detected](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/all_motors_found.png) 
 
 If you still have issues, they are maybe not in the right order or with the right configuration.
 Please click the "Check all motors" to verify all motor configurations match expected values.
 
-![Check_all_motors](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/check_motor_configuration.png)
+![Check_all_motors](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/check_motor_configuration.png)
 
 => If anything is not correct, the daemon will reflash all the motors when you restart it.
 If everything is correct, but you still have issues, please refer to the verifications below.
 
 **Motors inversion:** If you get "Motor hardware errors: ['Overload Error']" and blinking leds a few seconds after starting the robot **for the first time** and have two motors arm pointing upward.  
+It can also look like a crash: on its first wake-up after assembly, the head moves in a burst, then falls limp, and the robot may even drop off the network until it is restarted. The swapped motors push against each other, overload and cut their torque. Run the Testbench before looking at the power supply or the network.
+
 It is VERY likely there are motors not placed in the correct slot, e.g. motor 1 on slot 2.
 
-![Motors inversion symptom](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/motors_upward.png)
+To confirm it with the Testbench app (daemon off): fold the head by hand into its sleep position, then click "Read Positions". With every motor in its slot, it reads about: Stewart 1 -23°, Stewart 2 58°, Stewart 3 -10°, Stewart 4 9°, Stewart 5 -57°, Stewart 6 13°. The Stewart motors work in pairs (1-2, 3-4, 5-6), so a motor mounted in its partner's slot reads about the partner's value plus or minus 180°. For example, Stewart 1 reading about 238° and Stewart 2 about -203° means motors 1 and 2 are swapped.
+
+![Motors inversion symptom](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/motors_upward.png)
 
 **Check the arm orientation on the motor's horn**:
 Remove the faulty motor, then place the arm upward like in the attached picture. Then check if you can see the two line marks aligned as represented:
 
-![Marks_aligned](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/marks_aligned.png)
+![Marks_aligned](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/marks_aligned.png)
 
 If they are not, please remove the two screws securing the arm and put it back with the two lines matching.  
 
@@ -70,16 +62,13 @@ If they are not, please remove the two screws securing the arm and put it back w
 If it's too long inside the head, there might be insufficient slack underneath and the head cannot move freely.  
 So the motors force too much and can be damaged.
 
-![usb_cable_length](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/usb_cable_length.jpg)
+![usb_cable_length](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/usb_cable_length.jpg)
 
 Please let some slack to the usb cable to allow the head to move freely, even to its maximal height position.  
 
 
 
 **A motor feels broken:**
-We identified an issue affecting a limited production batch of Reachy Mini robots, related to a faulty batch of Dynamixel motors. 
-
-In most reported cases, the issue affects motor number 4 or one with QC label n°2544.
 
 If one of your motors, **blinks red and feels unusually hard to move when turned off** [(example video here)](https://drive.google.com/file/d/1UHTqUcb21aFThqlr2Qcx23VWqvj_y-ly/view?usp=sharing), and you are 100% sure the motor was in the correct slot.
 
@@ -90,7 +79,7 @@ If the issue persists, please contact support.
 
 **2. Some motors are not detected:**.
 
-![Some_motors_missing](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/missing_motors.png)
+![Some_motors_missing](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/missing_motors.png)
 
 - Only one motor is missing: Check the physical connection of that motor according to the assembly instructions.  
 If you are 100% sure the connection is okay, it can also be a motor not flashed properly. Please refer to the **Flashing issue** section below.
@@ -116,6 +105,6 @@ To do so, please follow the flashing procedure below:
 - Choose the preset of what the motor should be (e.g., motor 10 for the base rotation).
 - Click on "Reflash motor".
 
-![Reflash_motor](https://github.com/pollen-robotics/reachy_mini/raw/develop/docs/assets/reflash_motors.png)
+![Reflash_motor](https://github.com/pollen-robotics/reachy_mini/raw/main/docs/assets/reflash_motors.png)
 
 3. If you have multiple motors missing and are sure the connections are okay, you will need to reflash all the faulty/missing motors one by one, following the same procedure as above but unplugging all the other faulty motors to avoid ID conflicts.
