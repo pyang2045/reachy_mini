@@ -1,11 +1,12 @@
 import pytest
 
 from pet import person, script
+from pet import settings as saved
 
 
 @pytest.fixture(autouse=True)
 def settings(tmp_path, monkeypatch):
-    monkeypatch.setattr(person, "SETTINGS", tmp_path / "pet.json")
+    monkeypatch.setattr(saved, "PATH", tmp_path / "pet.json")
     restart(monkeypatch)
     return tmp_path / "pet.json"
 

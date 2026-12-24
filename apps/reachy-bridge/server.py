@@ -21,7 +21,7 @@ from buddy.routes import BuddyService, init_buddy
 from buddy.routes import router as buddy_router
 from buddy.state import load_persona
 from face_tracker import FaceTracker
-from pet import devices, script
+from pet import devices, script, volume
 from pet.mood import IdleLife, Mood
 from pet.motion import MotionMixer
 from pet.notices import Notices
@@ -92,6 +92,7 @@ class BridgeState:
         if devices.ENABLED:
             logger.info("Checking the robot's microphone, speaker and camera...")
             devices.check(self.mini.media)
+            volume.restore()
         logger.info("Loading emotions library...")
         try:
             self.emotions = RecordedMoves(EMOTIONS_DATASET)

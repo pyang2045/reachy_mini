@@ -19,7 +19,7 @@ import numpy as np
 import scipy.signal
 import soundfile as sf
 
-from . import lookup, person, script
+from . import lookup, person, script, volume
 from . import models as pet_models
 from .turns import SAMPLE_RATE, Audio
 
@@ -70,6 +70,20 @@ NAMES = (
 )
 
 
+# What each request should do to the volume, if anything.
+VOLUMES = (
+    ("小聲一點。", "-"),
+    ("你太大聲了。", "-"),
+    ("大聲一點，我聽不到。", "+"),
+    ("音量調到百分之五十。", "50"),
+    ("調到最大聲。", "100"),
+    ("Can you speak a bit louder?", "+"),
+    ("Turn your volume down to thirty percent.", "30"),
+    ("請你靜音。", "0"),
+    ("隔壁鄰居好吵喔。", None),
+    ("你的聲音好好聽。", None),
+)
+
 CHAT = (
     script.GREETING_NOTE,
     "你今天在做什麼？",
@@ -104,6 +118,24 @@ def check_names(models: pet_models.LocalModels) -> None:
         print(f"\n  Asked:  {said}\n  Wanted: {wanted!r}  Chose: {chose!r}")
         print("  Said:   " + " ".join(line.text for line in lines))
     print(f"\n  Right about names: {right} of {len(NAMES)}")
+
+    print(f"\n  The robot's speaker is at {volume.current()}%. It is left as it is.")
+    right = 0
+    for said, wanted in VOLUMES:
+        models.forget()
+        reader = script.ReplyReader()
+        lines = []
+        for piece in models.reply(
+            script.chat_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY),
+            script.with_feeling(said, "calm", volume=60),
+        ):
+            lines += reader.feed(piece)
+        lines += reader.finish()
+        chose = reader.volume if volume.about(said) else None
+        right += chose == wanted
+        print(f"\n  Asked:  {said}\n  Wanted: {wanted!r}  Chose: {chose!r}")
+        print("  Said:   " + " ".join(line.text for line in lines))
+    print(f"\n  Right about the volume: {right} of {len(VOLUMES)}")
 
     # A longer chat, as the pet holds it: the name may come up only once.
     models.forget()
@@ -283,7 +315,7 @@ def main() -> None:
         "--conversation", action="store_true", help="only hold a live conversation"
     )
     parser.add_argument(
-        "--names", action="store_true", help="only check asking for a new name"
+        "--names", action="store_true", help="only check asking for another name or volume"
     )
     args = parser.parse_args()
     if args.conversation:

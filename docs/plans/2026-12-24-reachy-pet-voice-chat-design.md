@@ -90,6 +90,10 @@ python -m pet.check --samples ~/Desktop/pet-voices   # downloads models, times t
 
 Claude Code reactions are held back while someone is chatting.
 
+Ask the pet to speak up or down, or for a level such as 50%, and it sets the volume of the robot's
+own speaker, never the computer's. That is kept in `~/.reachy-pet.json` too. It goes no lower than
+20% unless you ask for silence, which lasts until you ask for more or restart the pet.
+
 `/buddy off` stops all unprompted speech. Chat still works.
 
 ## When Claude Code needs you

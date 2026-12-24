@@ -1,20 +1,17 @@
 """What the pet calls its person, which they can change by asking it to."""
 
-import json
 import logging
 import os
 import re
 import threading
 from collections.abc import Callable
-from pathlib import Path
 from typing import Optional
+
+from . import settings
 
 logger = logging.getLogger(__name__)
 
 DEFAULT = "主人/Master"
-SETTINGS = Path(
-    os.environ.get("REACHY_PET_SETTINGS", "~/.reachy-pet.json")
-).expanduser()
 
 _ASKED = re.compile(
     r"叫我|喊我|稱呼我|称呼我|我叫|我的名字|call(ing)? me|my name|i'm called", re.I
@@ -46,15 +43,11 @@ def names() -> tuple[str, str]:
 
 
 def _saved() -> Optional[str]:
-    try:
-        saved = json.loads(SETTINGS.read_text(encoding="utf-8"))["calls_me"]
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, KeyError, TypeError) as e:
-        logger.warning("Cannot read %s: %s", SETTINGS, type(e).__name__)
+    saved = settings.load("calls_me")
+    if not isinstance(saved, str):
         return None
     # A slash alone: the person asked not to be called anything.
-    return str(saved) or "/"
+    return saved or "/"
 
 
 def asked_for(setting: str, said: str) -> bool:
@@ -78,15 +71,7 @@ def rename(setting: str, said: str) -> bool:
     new = parse(setting)
     with _lock:
         _names = new
-        try:
-            tmp = SETTINGS.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({"calls_me": "/".join(new) if any(new) else ""}),
-                encoding="utf-8",
-            )
-            tmp.replace(SETTINGS)
-        except OSError as e:
-            logger.warning("Cannot save the new name: %s", type(e).__name__)
+    settings.save("calls_me", "/".join(new) if any(new) else "")
     logger.info("The person chose what to be called")
     return True
 

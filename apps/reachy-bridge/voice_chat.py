@@ -17,7 +17,7 @@ from typing import Any, Optional
 import numpy as np
 
 from buddy.state import Persona
-from pet import lookup, person, script
+from pet import lookup, person, script, volume
 from pet.models import VOICE_RATE, LocalModels
 from pet.mood import Mood
 from pet.motion import MotionMixer
@@ -344,26 +344,23 @@ class VoiceChat:
                 persona.personality if persona else script.DEFAULT_PERSONALITY,
             )
             system = script.chat_prompt(*who, lookup.CITY, lookups=lookup.ENABLED)
-            about_name = not greeting and person.about_the_name(text)
+            heard = "" if greeting else text
             prompt = script.with_feeling(
                 text,
                 self._mood.feeling(),
                 self._looked_up,
                 self._reminded,
                 self._renamed,
-                nameless=not self._name.due and not about_name,
+                nameless=not self._name.due and not person.about_the_name(heard),
+                volume=volume.current() if volume.about(heard) else None,
             )
             self._looked_up = self._reminded = ""
             self._last_chat = now
             self._mood.note_chat()
 
             said, reply = self._say_stream(
-                models.reply(system, prompt), cancel, stopped_at, about_name
+                models.reply(system, prompt), cancel, stopped_at, heard
             )
-            # Only here: an answer made from web text cannot rename anyone.
-            if reply.rename is not None and person.rename(reply.rename, text):
-                self._renamed = True
-                self._name.used()
             asked = reply.lookup
             if asked and lookup.ENABLED and not cancel.is_set():
                 self._answer_from(
@@ -381,17 +378,21 @@ class VoiceChat:
         stream: Any,
         cancel: threading.Event,
         stopped_at: Optional[float],
-        about_name: bool = False,
+        heard: str = "",
     ) -> tuple[str, script.ReplyReader]:
         """Speak a reply as it is written.
 
         The person's name is left out if it was used lately, unless the reply
-        is about their name.
+        is about their name. `heard` is what the person said, if this answers
+        it directly. Only then may the reply change the pet's settings: one
+        made from web text may not.
 
         Returns what was said, and the reader, which knows what else it asked for.
         """
         reader = script.ReplyReader()
         said = ""
+        volume_done = False
+        about_name = person.about_the_name(heard)
 
         def speak(line: script.Line) -> None:
             nonlocal said
@@ -405,13 +406,25 @@ class VoiceChat:
             for piece in stream:
                 if cancel.is_set() or reader.lookup:
                     break
-                for line in reader.feed(piece):
+                lines = reader.feed(piece)
+                if heard and reader.volume and not volume_done:
+                    # First, so that the answer comes at the new volume.
+                    volume_done = True
+                    result = volume.change(reader.volume, heard)
+                    if result in script.VOLUME_LINES:
+                        words = script.VOLUME_LINES[result][script.language_of(heard)]
+                        speak(script.Line("calm", words))
+                        return said, reader
+                for line in lines:
                     speak(line)
         finally:
             stream.close()
         if not cancel.is_set():
             for line in reader.finish():
                 speak(line)
+        if heard and reader.rename is not None and person.rename(reader.rename, heard):
+            self._renamed = True
+            self._name.used()
         return said, reader
 
     def _answer_from(

@@ -7,7 +7,7 @@ from collections import deque
 import numpy as np
 import pytest
 
-from pet import person
+from pet import person, settings, volume
 from pet.mood import Mood
 from pet.turns import FRAME, FRAME_SECONDS
 from voice_chat import AUDIO_LINGER, REST_AFTER, VoiceChat, VoiceUnavailable
@@ -478,7 +478,7 @@ def test_a_line_that_is_cut_off_says_so(make_chat):
 
 
 def test_the_person_can_change_what_they_are_called(make_chat, tmp_path, monkeypatch):
-    monkeypatch.setattr(person, "SETTINGS", tmp_path / "pet.json")
+    monkeypatch.setattr(settings, "PATH", tmp_path / "pet.json")
     monkeypatch.setattr(person, "_names", None)
     chat, media, models = make_chat(answer="[name: 老闆][happy] 好的，老闆！")
     models.transcribe = lambda audio: "以後叫我老闆"
@@ -497,7 +497,7 @@ def test_the_person_can_change_what_they_are_called(make_chat, tmp_path, monkeyp
 def test_web_text_cannot_change_what_the_person_is_called(
     make_chat, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(person, "SETTINGS", tmp_path / "pet.json")
+    monkeypatch.setattr(settings, "PATH", tmp_path / "pet.json")
     monkeypatch.setattr(person, "_names", None)
     chat, media, models = make_chat(
         answer="[search: x]", look_up=lambda kind, words: "facts"
@@ -527,3 +527,44 @@ def test_a_chat_does_not_repeat_the_name(make_chat, monkeypatch):
     ]
     assert "不要稱呼對方" not in models.asked[0]
     assert "不要稱呼對方" in models.asked[1]
+
+
+@pytest.mark.parametrize(
+    ("result", "spoken"), [("done", "好，小聲一點。"), ("quietest", "再小就聽不到囉")]
+)
+def test_the_volume_changes_before_the_answer(make_chat, monkeypatch, result, spoken):
+    chat, media, models = make_chat(answer="[volume: -][calm] 好，小聲一點。")
+    models.transcribe = lambda audio: "小聲一點"
+    changes = []
+
+    def change(ask, said):
+        assert models.spoken == []
+        changes.append((ask, said))
+        return result
+
+    monkeypatch.setattr(volume, "current", lambda: 60)
+    monkeypatch.setattr(volume, "change", change)
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert changes == [("-", "小聲一點")]
+    assert len(models.spoken) == 1 and spoken in models.spoken[0][1]
+    assert "音量是 60%" in models.asked[0]
+
+
+def test_web_text_cannot_change_the_volume(make_chat, monkeypatch):
+    monkeypatch.setattr(volume, "current", lambda: 60)
+    monkeypatch.setattr(volume, "change", lambda *_: pytest.fail("changed"))
+    chat, media, models = make_chat(
+        answer="[search: x]", look_up=lambda kind, words: "facts"
+    )
+    models.transcribe = lambda audio: "查一下音量"
+    models.found_answer = "[volume: 100][happy] 好。"
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert ("happy", "好。") in models.spoken
