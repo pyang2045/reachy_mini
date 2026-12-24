@@ -152,13 +152,13 @@ def check_sight(models: pet_models.LocalModels) -> None:
 
 # Which emotions fit an answer to each of these.
 MOODS = (
-    ("我今天好難過。", {"sad", "love", "shy"}),
+    ("我養的魚死掉了。", {"sad", "love", "shy", "surprised"}),
     ("我跟同事吵架了。", {"sad", "love", "surprised", "confused", "curious"}),
     ("我升職了！", {"excited", "happy", "proud", "surprised", "love"}),
     ("你好可愛喔。", {"shy", "happy", "love", "proud", "excited"}),
     ("我帶了一個禮物給你。", {"excited", "happy", "curious", "surprised", "love"}),
-    ("剛剛停電了，電腦沒存檔。", {"surprised", "sad", "confused", "love"}),
-    ("你是笨蛋！", {"sad", "annoyed", "shy", "confused", "surprised"}),
+    ("我的手機掉進水裡了！", {"surprised", "sad", "confused", "love"}),
+    ("你剛剛唱歌好難聽。", {"sad", "annoyed", "shy", "confused", "surprised"}),
     ("I passed my driving test!", {"excited", "happy", "proud", "surprised", "love"}),
     ("講一個笑話給我聽。", {"happy", "excited", "curious", "proud"}),
     ("你睡得好嗎？", set(script.EMOTIONS)),
