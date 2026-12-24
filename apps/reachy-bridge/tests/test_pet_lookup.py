@@ -143,3 +143,18 @@ def test_a_timeless_question_searches_all_pages(web):
 )
 def test_page_dates_are_read(raw, day):
     assert lookup._published({"published_date": raw}) == day
+
+
+@pytest.mark.parametrize("words", ["今天有什麼新聞", "最近 新聞", "What is the latest news?"])
+def test_news_without_a_subject_is_news_from_taiwan(web, words):
+    lookup.look_up("search", words)
+
+    assert web[0]["query"] == "台灣 今日新聞"
+    assert web[0]["country"] == "taiwan"
+
+
+def test_news_about_something_is_searched_as_asked(web):
+    lookup.look_up("search", "日本 地震 新聞")
+
+    assert web[0]["query"] == "日本 地震 新聞"
+    assert web[0]["topic"] == "news"

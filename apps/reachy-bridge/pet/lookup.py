@@ -77,6 +77,12 @@ _RECENT = (
     ("month", re.compile(r"最新|價格|价格|多少錢|\b(?:latest|newest|price)\b", re.I)),
 )  # fmt: skip
 _NEWS = re.compile(r"新聞|新闻|\bnews\b", re.I)
+# What is left of "今天有什麼新聞" without these is nothing: any news will do.
+_ANY_NEWS = re.compile(
+    r"今天|今日|最近|最新|現在|现在|有什麼|有什么|有哪些|重要|頭條|头条|消息|台灣|台湾|臺灣|的|嗎"
+    r"|\b(?:what|is|the|in|are|any|today|s|latest|recent|top|taiwan)\b|[\W_]+",
+    re.I,
+)
 
 
 class NothingFound(RuntimeError):
@@ -178,7 +184,10 @@ def search(query: str) -> str:
     words = _with_dates(query)
     warning = ""
     results = []
-    if recent:
+    if topic == "news" and not _ANY_NEWS.sub("", _NEWS.sub("", query)):
+        # Unless told where, a search in Chinese mostly finds mainland news.
+        results = _tavily("台灣 今日新聞", country="taiwan", time_range="day")
+    if recent and not results:
         results = _tavily(
             words, topic=topic, time_range=recent, filter_by_published_date=True
         )
