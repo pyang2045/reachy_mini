@@ -106,3 +106,23 @@ def test_the_dictionary_reads_numbers():
 @pytest.mark.parametrize("words", ["我有一點累", "千萬別忘記", "萬一下雨"])
 def test_words_that_look_like_numbers_are_not(words):
     assert not taiwanese._NUMBER.search(words)
+
+
+@pytest.mark.parametrize(
+    "number, said",
+    [
+        ("二十三", "jī-tsa̍p-sann"),
+        ("十九", "tsa̍p-káu"),
+        ("十一", "tsa̍p-it"),
+        ("一百零五", "tsi̍t-pah-khòng-gōo"),
+        ("二百", "nn̄g-pah"),
+        ("二", "nn̄g"),
+        ("二零二六", "jī-khòng-jī-lio̍k"),
+    ],
+)
+def test_numbers_are_read_as_one_word(number, said):
+    assert taiwanese.say_number(number) == said
+
+
+def test_rare_spellings_are_understood():
+    assert taiwanese.tailo("hō· hoaᴺ") == "hōo huann"

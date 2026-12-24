@@ -20,7 +20,9 @@ from .turns import Audio
 logger = logging.getLogger(__name__)
 
 HOME = Path(os.environ.get("REACHY_PET_TAIWANESE", "~/.cache/reachy-pet")).expanduser()
-TRANSLATOR = HOME / "taigi-translator-4bit"
+# "8bit" gets more meanings right; "4bit" is up to about 1.2 s a line faster.
+SIZE = os.environ.get("REACHY_PET_TAIWANESE_TRANSLATOR", "8bit")
+TRANSLATOR = HOME / f"taigi-translator-{SIZE}"
 VOICE = HOME / "taigi-voice" / "omnivoice-taigi-bf16"
 CLIP = HOME / "taigi-voice" / "vivian-ref.wav"
 CLIP_WORDS = HOME / "taigi-voice" / "vivian-ref.txt"
@@ -154,7 +156,8 @@ def tailo(poj: str) -> str:
 
     Tâi-lô passes through unchanged.
     """
-    text = unicodedata.normalize("NFD", poj)
+    text = unicodedata.normalize("NFD", poj).replace("ᴺ", "ⁿ")
+    text = re.sub("(?<=[oO])([\u0300-\u030d]?)·", "\\1\u0358", text)
     return unicodedata.normalize("NFC", _SYLLABLE.sub(_syllable, text))
 
 
@@ -173,11 +176,44 @@ _LATIN = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _READINGS = {"哇": "uah", "紮": "tsah"}
 
 
+_PLACES = {"十": "tsa̍p", "百": "pah", "千": "tshing", "萬": "bān"}
+_SAID = dict(
+    zip(
+        "零一二兩三四五六七八九",
+        "khòng it jī nn̄g sann sì gōo la̍k tshit peh káu".split(),
+    )
+)
+_YEAR = dict(
+    zip("零一二三四五六七八九", "khòng it jī sam sù ngóo lio̍k tshit pat kiú".split())
+)
+
+
+def say_number(number: str) -> str:
+    """Read a number in Chinese characters as one word of Tâi-lô."""
+    if len(number) > 1 and not any(c in _PLACES for c in number):
+        return "-".join(_YEAR.get(c, _SAID[c]) for c in number)  # digit by digit
+    parts = []
+    for i, c in enumerate(number):
+        after = number[i + 1 : i + 2]
+        if c in _PLACES:
+            parts.append(_PLACES[c])
+        elif c == "一" and (after or len(number) == 1):
+            parts.append("tsi̍t")
+        elif c == "二" and (after in tuple("百千萬") or len(number) == 1):
+            parts.append("nn̄g")
+        else:
+            parts.append(_SAID[c])
+    return "-".join(parts)
+
+
 def _by_dictionary(hanzi: str) -> str:
     from taibun import Converter
 
     for word, reading in _READINGS.items():
         hanzi = hanzi.replace(word, f" {reading} ")
+    # The dictionary would break numbers up in odd places.
+    hanzi = hanzi.replace("百分之", " pah-hun-tsi ")
+    hanzi = _NUMBER.sub(lambda m: f" {say_number(m[0])} ", hanzi)
     return str(Converter(system="Tailo", sandhi="none").get(hanzi)).strip()
 
 
