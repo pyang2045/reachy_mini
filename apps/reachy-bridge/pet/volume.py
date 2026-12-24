@@ -22,6 +22,56 @@ _SILENCE = re.compile(
     re.I,
 )
 
+_MORE = r"(一點|一点|點|点|些)"
+_LOUDER = re.compile(
+    rf"大[聲声]{_MORE}|再大[聲声]|(音量|[聲声]音).{{0,4}}(大|高){_MORE}"
+    r"|聽不(到|見|清楚)你|听不(到|见|清楚)你"
+    r"|\blouder\b|speak up|turn (it|(the|your) volume) up|volume up",
+    re.I,
+)
+_QUIETER = re.compile(
+    rf"小[聲声]{_MORE}|再小[聲声]|(你|^)太大[聲声]|(不要|別|别).{{0,3}}大[聲声]"
+    rf"|(音量|[聲声]音).{{0,4}}(小|低){_MORE}"
+    r"|\bquieter\b|\bsofter\b|too loud|turn (it|(the|your) volume) down|volume down",
+    re.I,
+)
+_LOUDEST = re.compile(r"最大[聲声]|音量.{0,3}最大|(max|full|maximum) volume", re.I)
+_LEVEL = re.compile(
+    r"(?:音量|[聲声]音|volume)\D{0,14}?(?:百分之)?"
+    r"(\d{1,3}|[零一二兩三四五六七八九十百]{1,4})(?!\s*[點点些下])",
+    re.I,
+)
+_DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")} | {"兩": 2}
+_LONGEST = 40  # longer talk about sound is a story, not a request
+
+
+def _number(text: str) -> int:
+    """Read 50, 五十 or 一百."""
+    if text.isdigit():
+        return int(text)
+    if "百" in text:
+        return 100
+    tens, ten, ones = text.rpartition("十")
+    if not ten:
+        return _DIGITS.get(text[-1], 0)
+    return 10 * _DIGITS.get(tens, 1) + _DIGITS.get(ones, 0)
+
+
+def request(said: str) -> Optional[str]:
+    """Return what the person's words plainly ask for: "+", "-" or a level."""
+    said = said.strip()
+    if len(said) > _LONGEST:
+        return None
+    if level := _LEVEL.search(said):
+        return str(_number(level[1]))
+    if _LOUDEST.search(said):
+        return "100"
+    if _QUIETER.search(said):
+        return "-"
+    if _LOUDER.search(said):
+        return "+"
+    return None
+
 
 def about(said: str) -> bool:
     """Whether the person's words are about how loud something is."""
@@ -79,6 +129,7 @@ def change(ask: str, said: str) -> Optional[str]:
     `ask` is "+", "-" or a level. Returns "done", "loudest", "quietest" or
     "failed", or None if nothing was asked for.
     """
+    ask = request(said) or ask
     asked = re.fullmatch(r"([+-])|(\d{1,3})\s*%?", ask.strip())
     if asked is None or not about(said):
         return None
@@ -93,11 +144,18 @@ def change(ask: str, said: str) -> Optional[str]:
         level = now + STEP if asked[1] == "+" else now - STEP
     else:
         level = int(asked[2])
+        if level and request(said) is None:
+            # No level was named, so the model made one up. Take only its direction.
+            now = current()
+            if now is None:
+                return "failed"
+            level = now + STEP if level > now else now - STEP
         if level == 0 and _SILENCE.search(said):
             # Not kept: a pet that starts up mute would seem broken.
             return "done" if _set(0) else "failed"
     level = max(QUIETEST, min(100, level))
     if not _set(level):
         return "failed"
+    logger.info("Speaker volume now reads %s%%", current())
     settings.save("volume", level)
     return "done"

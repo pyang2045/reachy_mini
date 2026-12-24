@@ -38,6 +38,8 @@ def speaker(tmp_path, monkeypatch):
         ("50", "音量調到五十", 50),
         ("5", "音量調到五", volume.QUIETEST),
         ("0", "最小聲", volume.QUIETEST),
+        ("80", "大聲一點", 75),
+        ("80", "說話可以再大點聲嗎", 75),
         ("999", "最大聲", 100),
     ],
 )
@@ -67,7 +69,7 @@ def test_the_ends_of_the_range_are_reported(speaker):
     assert volume.change("-", "小聲一點") == "quietest"
 
 
-@pytest.mark.parametrize(("ask", "said"), [("+", "你好"), ("loud", "大聲一點")])
+@pytest.mark.parametrize(("ask", "said"), [("+", "你好"), ("loud", "你的聲音真好聽")])
 def test_nothing_else_changes_the_volume(speaker, ask, said):
     assert volume.change(ask, said) is None
     assert speaker.level == 60
@@ -103,3 +105,32 @@ def test_the_volume_is_taken_out_of_the_reply(ask):
     lines += reader.finish()
     assert reader.volume == ask.rstrip("%")
     assert [line.text for line in lines] == ["好喔！"]
+
+
+@pytest.mark.parametrize(
+    ("said", "ask"),
+    [
+        ("大聲一點，我聽不到。", "+"),
+        ("我聽不清楚你在說什麼", "+"),
+        ("小聲一點。", "-"),
+        ("你太大聲了。", "-"),
+        ("不要這麼大聲", "-"),
+        ("音量大一點", "+"),
+        ("音量調低一點", "-"),
+        ("音量調到百分之五十。", "50"),
+        ("音量調到 35", "35"),
+        ("把聲音調到三十五", "35"),
+        ("音量十五", "15"),
+        ("音量一百", "100"),
+        ("調到最大聲。", "100"),
+        ("Can you speak a bit louder?", "+"),
+        ("Turn your volume down, please.", "-"),
+        ("Set the volume to 40 percent.", "40"),
+        ("隔壁鄰居好吵喔。", None),
+        ("你的聲音好好聽。", None),
+        ("請你靜音。", None),
+        ("今天天氣真好", None),
+    ],
+)
+def test_plain_requests_need_no_language_model(said, ask):
+    assert volume.request(said) == ask

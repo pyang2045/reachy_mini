@@ -67,7 +67,7 @@ _FACTS = """（對方問：{question}
 ----
 {facts}
 ----
-今天真的是{today}，這個日期以前的資料都不是未來。每筆資料前面是它的日期。
+現在是{today}，你記得的事比較舊。每筆資料前面是它的日期，都是真的，不要懷疑，也不要說明今天幾號。
 根據資料，用一到兩句短句口語回答對方的問題，數字要正確。以資料為準，不要用你自己記得的舊知識。資料裡沒有答案就老實說沒查到。{answer_in}）"""
 
 _SIGHT = """（對方問：{question}
@@ -140,6 +140,7 @@ def with_feeling(
     renamed: bool = False,
     nameless: bool = False,
     volume: Optional[int] = None,
+    done: str = "",
 ) -> str:
     """Attach the pet's feeling, the time, and the language to answer in.
 
@@ -148,6 +149,7 @@ def with_feeling(
     means it still has an older name for the person. `nameless` asks for a
     reply without the name, which small models otherwise repeat every time.
     `volume` is how loud the pet is, for when they ask about it.
+    `done` is what the pet has just done because they asked for it.
     """
     now = datetime.now()
     clock = f"{now:%Y-%m-%d} 星期{'一二三四五六日'[now.weekday()]} {now:%H:%M}"
@@ -168,6 +170,8 @@ def with_feeling(
         earlier += f"你現在的音量是 {volume}%。"
     if nameless:
         earlier += "這次直接說話，不要稱呼對方。"
+    if done:
+        earlier += f"對方剛剛要你做的事已經完成：{done}簡短答應一聲就好，不用寫標記。"
     return (
         f"（{earlier}現在是{clock}。你現在的心情：{FEELINGS[feeling][0]}。"
         f"{_answer_in(text)}）{text}"
@@ -184,6 +188,14 @@ def from_facts(question: str, facts: Optional[str]) -> str:
         today=f"{datetime.now():%Y-%m-%d}",
         answer_in=_answer_in(question),
     )
+
+
+def renamed_to() -> str:
+    """Say what the pet now calls its person, as something it has done."""
+    name = person.names()[0]
+    if name:
+        return f"以後叫對方「{name}」。這是對方的稱呼，不是你的名字。"
+    return "以後不叫對方任何稱呼。"
 
 
 def from_sight(question: str, seen: bool) -> str:

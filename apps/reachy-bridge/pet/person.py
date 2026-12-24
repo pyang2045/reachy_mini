@@ -50,6 +50,34 @@ def _saved() -> Optional[str]:
     return saved or "/"
 
 
+# 「以後叫我老闆」 or 「你可以叫我小美嗎」, but not 「明天叫我起床」.
+_NEW_NAME = re.compile(
+    r"(?:以後|以后|之後|從現在|从现在|可以|請|请|改|就)[^，。,.!！?？]{0,6}?(?:叫|喊|稱呼|称呼)我"
+    r"(?:做|為)?\s*([^\s，。,.!！?？、]{1,8}?)(?:就好|就行|好了|好嗎|吧|嗎|吗|呢|喔|哦|啦)*[，。,.!！?？\s]*$"
+    r"|(?:from now on,?|please|you can|can you|could you)[^.!?]{0,12}? call me "
+    r"([A-Za-z][A-Za-z' -]{0,19}?)(?: from now on| please)?[.!?\s]*$"
+    r"|^\s*call me ([A-Za-z][A-Za-z' -]{0,19}?)(?: from now on| please)?[.!?\s]*$",
+    re.I,
+)
+_NOT_A_NAME = re.compile(
+    r"^(起|吃|去|做|睡|喝|出|回|來|来|早|幾|几|什麼|什么|別的|别的|名字|一聲|一下|一次|的)"
+    r"|^(at|in|on|back|when|later|if|tomorrow|tonight|again|a|an|by|what|now)\b",
+    re.I,
+)
+
+
+def request(said: str) -> Optional[str]:
+    """Return the name that the person's words plainly ask for, "" for none."""
+    if found := _NEW_NAME.search(said.strip()):
+        name = next(n for n in found.groups() if n)
+        if not _ASKED_FOR_NONE.search(said) and not _NOT_A_NAME.search(name):
+            return name.strip()
+    elif _ASKED_FOR_NONE.search(said) and "叫我什" not in said:
+        if any(n and n.casefold() in said.casefold() for n in names()):
+            return ""
+    return None
+
+
 def asked_for(setting: str, said: str) -> bool:
     """Whether the person's own words ask for this name, or for none."""
     new = parse(setting)
@@ -125,6 +153,10 @@ class Sparingly:
     def used(self) -> None:
         """Note that the name was just said."""
         self._used = self._clock()
+
+    def free(self) -> None:
+        """Let the name be used right away."""
+        self._used = None
 
     def limit(self, text: str) -> str:
         """Return a line as it should be said."""

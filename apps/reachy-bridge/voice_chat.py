@@ -354,6 +354,25 @@ class VoiceChat:
                 *who, lookup.CITY, lookups=lookup.ENABLED, sight=models.can_see
             )
             heard = "" if greeting else text
+            # Plain requests are carried out first: a small model is not
+            # reliable at it, and the answer then comes at the new volume.
+            done = refused = ""
+            if (name := person.request(heard)) is not None:
+                if person.rename(name, heard):
+                    self._renamed = True
+                    self._name.free()  # to say it when agreeing
+                    done = script.renamed_to()
+            elif ask := volume.request(heard):
+                result = volume.change(ask, heard)
+                if result == "done":
+                    done = f"音量調到 {volume.current()}%。"
+                elif result:
+                    refused = script.VOLUME_LINES[result][script.language_of(heard)]
+            if refused:
+                self._speak(script.Line("calm", refused), cancel, stopped_at)
+                self.turn_count += 1
+                self._last_chat = self._clock()
+                return
             prompt = script.with_feeling(
                 text,
                 self._mood.feeling(),
@@ -361,14 +380,15 @@ class VoiceChat:
                 self._reminded,
                 self._renamed,
                 nameless=not self._name.due and not person.about_the_name(heard),
-                volume=volume.current() if volume.about(heard) else None,
+                volume=volume.current() if volume.about(heard) and not done else None,
+                done=done,
             )
             self._looked_up = self._reminded = ""
             self._last_chat = now
             self._mood.note_chat()
 
             said, reply = self._say_stream(
-                models.reply(system, prompt), cancel, stopped_at, heard
+                models.reply(system, prompt), cancel, stopped_at, "" if done else heard
             )
             asked = reply.lookup
             if asked and asked[0] == "look":

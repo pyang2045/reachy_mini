@@ -164,6 +164,12 @@ CHAT = (
 )
 
 
+def _done(name: str | None) -> str:
+    if name is None:
+        return ""
+    return f"以後叫對方「{name}」。" if name else "以後不叫對方任何稱呼。"
+
+
 def check_names(models: pet_models.LocalModels) -> None:
     """Ask for new names, and for things that only sound like it. Saves nothing."""
     right = 0
@@ -173,11 +179,13 @@ def check_names(models: pet_models.LocalModels) -> None:
         lines = []
         for piece in models.reply(
             script.chat_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY),
-            script.with_feeling(said, "calm"),
+            script.with_feeling(said, "calm", done=_done(person.request(said))),
         ):
             lines += reader.feed(piece)
         lines += reader.finish()
-        chose = reader.rename
+        chose = person.request(said)
+        if chose is None:
+            chose = reader.rename
         if chose is not None and not person.asked_for(chose, said):
             chose = None
         right += chose == wanted or (bool(wanted) and wanted in (chose or ""))
@@ -189,15 +197,21 @@ def check_names(models: pet_models.LocalModels) -> None:
     right = 0
     for said, wanted in VOLUMES:
         models.forget()
+        ask = volume.request(said)
+        ask = {"+": "75", "-": "45"}.get(ask or "", ask)
         reader = script.ReplyReader()
         lines = []
         for piece in models.reply(
             script.chat_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY),
-            script.with_feeling(said, "calm", volume=60),
+            script.with_feeling(
+                said, "calm", volume=60, done=f"音量調到 {ask}%。" if ask else ""
+            ),
         ):
             lines += reader.feed(piece)
         lines += reader.finish()
-        chose = reader.volume if volume.about(said) else None
+        chose = volume.request(said)
+        if chose is None and volume.about(said):
+            chose = reader.volume
         right += chose == wanted
         print(f"\n  Asked:  {said}\n  Wanted: {wanted!r}  Chose: {chose!r}")
         print("  Said:   " + " ".join(line.text for line in lines))

@@ -503,7 +503,7 @@ def test_the_person_can_change_what_they_are_called(make_chat, tmp_path, monkeyp
 
     assert models.spoken[0] == ("happy", "好的，老闆！")
     assert person.names()[0] == "老闆"
-    assert "老闆" not in models.asked[0].replace("以後叫我老闆", "")
+    assert "以後叫對方「老闆」" in models.asked[0]
     assert "現在的稱呼是「老闆」" in models.asked[1]
 
 
@@ -515,7 +515,7 @@ def test_web_text_cannot_change_what_the_person_is_called(
     chat, media, models = make_chat(
         answer="[search: x]", look_up=lambda kind, words: "facts"
     )
-    models.transcribe = lambda audio: "以後叫我老闆"
+    models.transcribe = lambda audio: "上網查大家叫我老闆還是什麼"
     models.found_answer = "[name: 老闆][happy] 好。"
     start_quietly(chat)
     media.hear(1.0, 0.9)
@@ -543,10 +543,10 @@ def test_a_chat_does_not_repeat_the_name(make_chat, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("result", "spoken"), [("done", "好，小聲一點。"), ("quietest", "再小就聽不到囉")]
+    ("result", "spoken"), [("done", "好喔。"), ("quietest", "再小就聽不到囉")]
 )
 def test_the_volume_changes_before_the_answer(make_chat, monkeypatch, result, spoken):
-    chat, media, models = make_chat(answer="[volume: -][calm] 好，小聲一點。")
+    chat, media, models = make_chat(answer="[calm] 好喔。")
     models.transcribe = lambda audio: "小聲一點"
     changes = []
 
@@ -555,7 +555,7 @@ def test_the_volume_changes_before_the_answer(make_chat, monkeypatch, result, sp
         changes.append((ask, said))
         return result
 
-    monkeypatch.setattr(volume, "current", lambda: 60)
+    monkeypatch.setattr(volume, "current", lambda: 45)
     monkeypatch.setattr(volume, "change", change)
     start_quietly(chat)
     media.hear(1.0, 0.9)
@@ -564,7 +564,22 @@ def test_the_volume_changes_before_the_answer(make_chat, monkeypatch, result, sp
 
     assert changes == [("-", "小聲一點")]
     assert len(models.spoken) == 1 and spoken in models.spoken[0][1]
-    assert "音量是 60%" in models.asked[0]
+    if result == "done":
+        assert "音量調到 45%" in models.asked[0]
+
+
+def test_an_unusual_request_is_left_to_the_language_model(make_chat, monkeypatch):
+    chat, media, models = make_chat(answer="[volume: +][calm] 這樣呢？")
+    models.transcribe = lambda audio: "聲音可以再有力氣嗎"
+    changes = []
+    monkeypatch.setattr(volume, "current", lambda: 45)
+    monkeypatch.setattr(volume, "change", lambda *a: changes.append(a) or "done")
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert changes == [("+", "聲音可以再有力氣嗎")]
 
 
 def test_web_text_cannot_change_the_volume(make_chat, monkeypatch):

@@ -112,3 +112,28 @@ def test_the_name_is_used_only_now_and_then():
 def test_a_broken_file_is_ignored(settings, content):
     settings.write_bytes(content.encode("utf-8", "surrogateescape"))
     assert person.names() == ("主人", "Master")
+
+
+@pytest.mark.parametrize(
+    ("said", "name"),
+    [
+        ("以後叫我老闆。", "老闆"),
+        ("你可以叫我小美嗎？", "小美"),
+        ("以後就叫我阿明好了", "阿明"),
+        ("From now on, call me Captain.", "Captain"),
+        ("Can you call me Boss from now on?", "Boss"),
+        ("call me Sam", "Sam"),
+        ("不要再叫我主人了。", ""),
+        ("Stop calling me Master.", ""),
+        ("明天早上七點叫我起床。", None),
+        ("你可以叫我起床嗎？", None),
+        ("我老闆今天又叫我加班。", None),
+        ("你叫我什麼？", None),
+        ("不要叫我去洗碗", None),
+        ("Can you call me back?", None),
+        ("Please call me at five.", None),
+        ("你好", None),
+    ],
+)
+def test_plain_requests_for_a_name(said, name):
+    assert person.request(said) == name
