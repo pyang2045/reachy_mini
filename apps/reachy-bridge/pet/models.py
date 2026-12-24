@@ -179,6 +179,11 @@ class LocalModels:
             raise RuntimeError("the language model cannot see")
         yield from self._eyes.look(system, prompt, picture, MAX_REPLY_TOKENS)
 
+    def wake(self) -> None:
+        """Get ready to reply, as someone started talking. Safe on any thread."""
+        if self._apple:
+            self._apple.wake()
+
     def forget(self) -> None:
         """Start the next reply as a new conversation."""
         self._cache = None

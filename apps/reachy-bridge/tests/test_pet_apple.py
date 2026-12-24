@@ -121,8 +121,9 @@ def test_a_refusal_about_facts_is_spoken_too(sdk):
 def test_a_silent_model_does_not_hang_the_pet(sdk, monkeypatch):
     monkeypatch.setattr(apple, "PATIENCE", 0.05)
     brain = apple.Brain()
-    brain._thread.submit(time.sleep, 0.3)
-    FakeSession.script = [["一"]]
+    FakeSession.script = [["一"], ["二"]]
+    list(brain.reply("sys", "a", 160))
+    brain._turn.acquire()  # as if the last reply never ended
     with pytest.raises(TimeoutError):
         list(brain.reply("sys", "a", 160))
 
@@ -174,3 +175,28 @@ def test_the_pet_stops_before_reaching_for_the_robot(sdk, monkeypatch):
     monkeypatch.setattr(server, "ReachyMini", None)
     with pytest.raises(apple.Unavailable, match="Turn on Apple Intelligence"):
         server.BridgeState().start()
+
+
+def test_the_sample_replies_are_left_out(sdk):
+    FakeSession.script = [["好"]]
+    system = script.chat_prompt("Reachy", script.DEFAULT_PERSONALITY, sight=True)
+    assert "我就知道你可以" in system
+    list(apple.Brain().reply(system, "嗨", 160))
+    given = FakeSession.made[0].instructions
+    assert "對方說「" not in given and "You are back" not in given
+    assert "[excited]" in given and "只說會唸出來的話" in given and "[look:" in given
+
+
+def test_wakes_a_resting_model_once_and_apart_from_the_conversation(sdk, monkeypatch):
+    FakeSession.script = [["H"], ["好"]]
+    brain = apple.Brain()
+    brain.wake()
+    brain.wake()  # it is already waking up
+    for _ in range(100):
+        if FakeSession.made and FakeSession.made[0].finished:
+            break
+        time.sleep(0.01)
+    assert len(FakeSession.made) == 1
+    assert list(brain.reply("sys", "a", 160)) == ["好"]
+    brain.wake()  # just used
+    assert [s.asked for s in FakeSession.made] == [["Hi"], ["a"]]

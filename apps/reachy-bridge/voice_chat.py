@@ -707,6 +707,7 @@ class VoiceChat:
                 logger.info("Voice chat: interrupted")
             self.interrupt()
             self.is_hearing = True
+            self._models.wake()
         if utterance is not None:
             models = self._models
             if self._unanswered is not None:

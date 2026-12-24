@@ -76,6 +76,7 @@ class FakeModels:
         self.found_answer = "[happy] 明天會下雨喔。[search: secret]"
         self.spoken = []
         self.forgotten = 0
+        self.woken = 0
         self.threads = set()
         self.can_see = False
         self.looked = []
@@ -107,6 +108,9 @@ class FakeModels:
     def complete(self, system, prompt):
         self.threads.add(threading.get_ident())
         return "thought"
+
+    def wake(self):
+        self.woken += 1
 
     def forget(self):
         self.forgotten += 1

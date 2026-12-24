@@ -8,8 +8,10 @@ is imported only when this brain is chosen, because installing it needs Xcode.
 import asyncio
 import logging
 import queue
+import re
+import threading
+import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from .script import language_of
@@ -19,6 +21,9 @@ logger = logging.getLogger(__name__)
 # The model holds 8192 tokens. A character is at most about one token, in
 # Chinese, so this leaves room for the reply.
 MAX_CONVERSATION_CHARS = 6500
+# macOS rests the model after a few seconds without use, and waking it takes
+# about 1.5 s.
+RESTS_AFTER = 3.0
 PATIENCE = 20.0  # give up on a reply that brings nothing for this long
 
 # Added to the pet's instructions: things this model gets wrong without them.
@@ -26,9 +31,15 @@ RULES = """
 
 最重要的規則：
 - 先回應對方剛說的那句話。對方問問題，就直接說出答案，不要把問題重複一遍或丟回去。
-- 記得對方前面說過的事，被問到就說出來。
-- 對方說中文就全部用中文，說英文就全部用英文。
-- 要上網查的時候只寫標記，不要先猜答案。產品、價格和新聞用 [search: ]，只有天氣才用 [weather: ]。例如問 "What is the newest MacBook?" 就寫 [search: newest MacBook]。"""
+- 標籤要配合這一句的內容：對方難過、受傷、生氣或很累，用 [sad] 或 [love] 安慰；好消息用 [excited]、[happy] 或 [proud]；被稱讚用 [shy] 或 [happy]；被批評用 [sad] 或 [annoyed]；意外的事用 [surprised]；好奇用 [curious]。
+- 記得對方前面說過的事，被問到就說出來。只說跟對方的話有關的事，不要編自己看到什麼。
+- 對方說中文，整個回覆就全部用中文；說英文就全部用英文。
+- 每句話都要有標點符號。
+- 要查或要看的時候只寫標記，寫完就停，不要先猜答案。產品、價格和新聞用 [search: ]，只有天氣才用 [weather: ]。例如問 "What is the newest MacBook?" 就寫 [search: newest MacBook]。
+- 對方只是稱讚你的聲音時，不要寫 [volume: ]。"""
+
+# This model repeats the sample replies word for word, whatever it is told.
+_SAMPLES = re.compile(r"(例如：)?(\n  對方說[^\n]*)+")
 
 _DECLINED = {
     "chinese": "[confused] 這個我不太會回答耶，我們聊點別的好嗎？",
@@ -72,12 +83,16 @@ def check() -> None:
         raise Unavailable(f"Apple's on-device model is not available. {why}")
 
 
+def _instructions(system: str) -> str:
+    return _SAMPLES.sub("", system) + RULES
+
+
 class Brain:
     """Streams replies from Apple's model, and holds the conversation.
 
     A reply is always read to its end, on a thread of its own, even if the pet
-    was interrupted: the package can crash if a reply is dropped half-way, and
-    a conversation takes only one request at a time.
+    was interrupted: the package can crash if a reply is dropped half-way. A
+    conversation takes one request at a time, so its next reply waits for that.
     """
 
     def __init__(self) -> None:
@@ -85,10 +100,35 @@ class Brain:
         check()
         self._fm = _sdk()
         self._model = self._fm.SystemLanguageModel()
-        self._thread = ThreadPoolExecutor(1, thread_name_prefix="pet-apple")
         self._session: Optional[Any] = None
+        self._turn = threading.Lock()  # held while the conversation is replying
         self._chars = 0
+        self._used = float("-inf")
         logger.info("Pet: chatting with Apple's on-device model")
+
+    def wake(self) -> None:
+        """Have the model ready by the time the person has finished talking.
+
+        Returns at once.
+        """
+        if time.monotonic() - self._used < RESTS_AFTER:
+            return
+        self._used = time.monotonic()
+
+        async def nudge() -> None:
+            session = self._fm.LanguageModelSession("Reply briefly.", self._model)
+            options = self._fm.GenerationOptions(maximum_response_tokens=1)
+            async for _ in session.stream_response("Hi", options=options):
+                pass
+
+        def run() -> None:
+            try:
+                asyncio.run(nudge())
+            except Exception as e:
+                # The reply itself will say if something is wrong.
+                logger.debug("Pet: could not wake Apple's model: %s", type(e).__name__)
+
+        threading.Thread(target=run, name="pet-apple-wake", daemon=True).start()
 
     def forget(self) -> None:
         """Start the next reply as a new conversation."""
@@ -101,7 +141,7 @@ class Brain:
         session = self._session
         said = ""
         try:
-            for piece in self._stream(session, text, max_tokens):
+            for piece in self._stream(session, text, max_tokens, self._turn):
                 said += piece
                 yield piece
         except self._fm.ExceededContextWindowSizeError:
@@ -109,7 +149,7 @@ class Brain:
             if said:
                 return
             self._start(system)
-            yield from self._stream(self._session, text, max_tokens)
+            yield from self._stream(self._session, text, max_tokens, self._turn)
         except (self._fm.GuardrailViolationError, self._fm.RefusalError) as e:
             # Whatever it objected to is still in the conversation.
             self.forget()
@@ -126,19 +166,23 @@ class Brain:
 
     def stream(self, system: str, prompt: str, max_tokens: int) -> Iterator[str]:
         """Stream the answer to a single prompt, outside the conversation."""
-        session = self._fm.LanguageModelSession(system + RULES, self._model)
+        session = self._fm.LanguageModelSession(_instructions(system), self._model)
         try:
-            yield from self._stream(session, prompt, max_tokens)
+            yield from self._stream(session, prompt, max_tokens, threading.Lock())
         except (self._fm.GuardrailViolationError, self._fm.RefusalError) as e:
             logger.info("Pet: Apple's model declined to answer (%s)", type(e).__name__)
             english = "Reply only in English" in prompt
             yield _DECLINED["english" if english else "chinese"]
 
     def _start(self, system: str) -> None:
-        self._session = self._fm.LanguageModelSession(system + RULES, self._model)
-        self._chars = len(system) + len(RULES)
+        instructions = _instructions(system)
+        self._session = self._fm.LanguageModelSession(instructions, self._model)
+        self._turn = threading.Lock()
+        self._chars = len(instructions)
 
-    def _stream(self, session: Any, text: str, max_tokens: int) -> Iterator[str]:
+    def _stream(
+        self, session: Any, text: str, max_tokens: int, turn: threading.Lock
+    ) -> Iterator[str]:
         pieces: queue.Queue[Any] = queue.Queue()
         options = self._fm.GenerationOptions(
             temperature=0.6, maximum_response_tokens=max_tokens
@@ -154,12 +198,15 @@ class Brain:
 
         def run() -> None:
             try:
-                asyncio.run(read())
+                with turn:
+                    asyncio.run(read())
                 pieces.put(None)
             except BaseException as e:
                 pieces.put(e)
+            finally:
+                self._used = time.monotonic()
 
-        self._thread.submit(run)
+        threading.Thread(target=run, name="pet-apple", daemon=True).start()
         while True:
             try:
                 piece = pieces.get(timeout=PATIENCE)
