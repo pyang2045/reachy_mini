@@ -10,3 +10,16 @@ onnxruntime>=1.20
 # The pet's local ears, brain and voice need an Apple Silicon Mac on macOS 15+.
 mlx-audio>=0.6.13; sys_platform == "darwin" and platform_machine == "arm64"
 mlx-lm>=0.32.2; sys_platform == "darwin" and platform_machine == "arm64"
+# On macOS, GStreamer 1.28.10 drops every camera frame before it reaches the pet:
+# https://github.com/pollen-robotics/reachy_mini/issues/1686. reachy_mini pins only
+# the bundle, so pip would install 1.28.10 parts.
+gstreamer-cli==1.28.9; sys_platform == "darwin"
+gstreamer-ext-runtime==1.28.9; sys_platform == "darwin"
+gstreamer-gtk==1.28.9; sys_platform == "darwin"
+gstreamer-libs==1.28.9; sys_platform == "darwin"
+gstreamer-plugins==1.28.9; sys_platform == "darwin"
+gstreamer-plugins-gpl==1.28.9; sys_platform == "darwin"
+gstreamer-plugins-gpl-restricted==1.28.9; sys_platform == "darwin"
+gstreamer-plugins-libs==1.28.9; sys_platform == "darwin"
+gstreamer-plugins-restricted==1.28.9; sys_platform == "darwin"
+gstreamer-python==1.28.9; sys_platform == "darwin"
