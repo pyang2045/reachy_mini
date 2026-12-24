@@ -173,6 +173,17 @@ def check_conversation() -> bool:
         before = chat.turn_count
         if i == 1:
             chat.notice(False)  # the camera has lost the face
+        elif i == 2:
+            # Long enough alone to rest and close the microphone, then found.
+            chat._last_here = chat._last_chat = time.monotonic() - 3600
+            chat.notice(False)
+            rested = wait(lambda: not chat._audio_open, 10)
+            chat.notice(True)
+            back = wait(lambda: chat.is_listening, 5)
+            answered = answered and rested and back
+            wait(lambda: chat._mic is True and not chat.busy, 20)
+            print(f"  Rested: {rested}, listening again once seen: {back}")
+            before = chat.turn_count
         robot.talk(scipy.signal.resample_poly(voice, 2, 3).astype(np.float32))
         wait(lambda: not robot.talking, 15)
         heard = wait(lambda: chat.turn_count > before and not chat.busy, 25)

@@ -305,6 +305,7 @@ class FaceTracker:
 
         with mp.tasks.vision.FaceLandmarker.create_from_options(options) as landmarker:
             last_face_time = 0.0
+            lost = True  # not merely paused while the pet plays a move
             frame_count = 0
             fps_start = time.monotonic()
             self._search.begin(fps_start, hold=False)
@@ -372,6 +373,13 @@ class FaceTracker:
                         self._smooth_u = a * raw_u + (1 - a) * self._smooth_u
                         self._smooth_v = a * raw_v + (1 - a) * self._smooth_v
 
+                    if lost:
+                        lost = False
+                        if last_face_time:
+                            gone = now - last_face_time
+                            logger.info("Face found again after %.1f s", gone)
+                        else:
+                            logger.info("Face found")
                     self.face_detected = True
                     last_face_time = now
                     if self._search.active:
@@ -440,6 +448,7 @@ class FaceTracker:
                         logger.info("Gaze lost (face disappeared)")
                     self._was_tracking = False
                     self._smooth_body_yaw = 0.0
+                    lost = True
                     logger.info("Face lost, searching")
                     self._search.begin(now)
 

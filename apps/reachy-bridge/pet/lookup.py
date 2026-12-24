@@ -9,7 +9,8 @@ import logging
 import os
 import re
 import subprocess
-from datetime import date
+from datetime import date, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from functools import cache
 from typing import Any
 
@@ -62,9 +63,20 @@ _WEATHER = re.compile(
 _NOT_A_PLACE = re.compile(
     r"預報|预报|今天|明天|後天|后天|現在|现在|今晚|明早|這週|本週|週末|周末|一週|會不會|會|嗎|的"
     r"|\b(?:today|tomorrow|tonight|now|current|this|week|weekend|in|for|the|at)\b"
-    r"|\d+月\d+日|[\d/\-?？,，。]+",
+    r"|\d+月\d+日|[\d/\-?？,，。:：]+",
     re.I,
 )
+# Too wide for a forecast, or no place at all: use the home city.
+_HERE = {"台灣", "台湾", "taiwan", "這裡", "这里", "這邊", "附近", "外面", "here"}
+
+# How recent a page must be to answer the question, by what it asks about.
+_RECENT = (
+    ("week", re.compile(
+        r"今天|昨天|現在|现在|目前|最近|新聞|新闻|股價|股价|匯率|比分|比賽|比赛|誰贏"
+        r"|\b(?:today|yesterday|now|news|stock|score|won|current(?:ly)?)\b", re.I)),
+    ("month", re.compile(r"最新|價格|价格|多少錢|\b(?:latest|newest|price)\b", re.I)),
+)  # fmt: skip
+_NEWS = re.compile(r"新聞|新闻|\bnews\b", re.I)
 
 
 class NothingFound(RuntimeError):
@@ -105,6 +117,8 @@ def tavily_key() -> str:
 
 def weather(place: str) -> str:
     """Return the current weather and a week's forecast."""
+    if place.replace("臺", "台").casefold() in _HERE:
+        place = CITY
     if not place:
         return "不知道主人在哪個城市。請問他想知道哪裡的天氣。"
     spot = _locate(place)
@@ -152,9 +166,36 @@ def _locate(place: str) -> dict[str, Any]:
 
 
 def search(query: str) -> str:
-    """Return short extracts from the best web pages."""
+    """Return short extracts from the best web pages, each with its date.
+
+    For questions about now, only recent pages count. If there are none, older
+    ones are returned with a warning, so the pet does not pass them off as news.
+    """
     if not query:
         raise NothingFound("nothing to search for")
+    recent = next((span for span, asks in _RECENT if asks.search(query)), None)
+    topic = "news" if _NEWS.search(query) else "general"
+    words = _with_dates(query)
+    warning = ""
+    results = []
+    if recent:
+        results = _tavily(
+            words, topic=topic, time_range=recent, filter_by_published_date=True
+        )
+    if not results:
+        results = _tavily(words)
+        if recent:
+            warning = "注意：沒有找到最近的資料，以下可能已經過時，不能當成現在的情況。\n"
+    if not results:
+        raise NothingFound(query)
+    return warning + "\n".join(
+        f"{i}. （{_published(r)}）{_plain(r.get('title', ''), 80)}："
+        f"{_plain(r.get('content', ''))}"
+        for i, r in enumerate(results[:_RESULTS], 1)
+    )
+
+
+def _tavily(query: str, **options: Any) -> list[dict[str, Any]]:
     key = tavily_key()
     headers = (
         {"Authorization": f"Bearer {key}"}
@@ -163,18 +204,40 @@ def search(query: str) -> str:
     )
     response = requests.post(
         SEARCH_URL,
-        json={"query": query, "max_results": _RESULTS, "safe_search": True},
+        json={
+            "query": query,
+            "max_results": _RESULTS,
+            "safe_search": True,
+            "include_published_date": True,
+            **options,
+        },
         headers=headers,
         timeout=TIMEOUT,
     )
     response.raise_for_status()
-    results = response.json().get("results") or []
-    if not results:
-        raise NothingFound(query)
-    return "\n".join(
-        f"{i}. {_plain(r.get('title', ''), 80)}：{_plain(r.get('content', ''))}"
-        for i, r in enumerate(results[:_RESULTS], 1)
-    )
+    return list(response.json().get("results") or [])
+
+
+def _with_dates(query: str) -> str:
+    """Replace "yesterday" and the like, which a search engine cannot place."""
+    today = date.today()
+    for words, day in (
+        (r"昨天|\byesterday\b", today - timedelta(days=1)),
+        (r"今天|\btoday\b", today),
+    ):
+        query = re.sub(words, day.isoformat(), query, flags=re.I)
+    return query
+
+
+def _published(result: dict[str, Any]) -> str:
+    """Return a page's date, for the model to judge how old it is."""
+    raw = str(result.get("published_date") or "")
+    for parse in (datetime.fromisoformat, parsedate_to_datetime):
+        try:
+            return parse(raw).date().isoformat()
+        except (TypeError, ValueError):
+            continue
+    return "日期不明"
 
 
 def _plain(text: Any, limit: int = _RESULT_CHARS) -> str:

@@ -38,7 +38,9 @@ _FACTS = """（主人問：{question}
 ----
 {facts}
 ----
-根據資料，用一到兩句短句口語回答主人的問題，數字要正確。資料裡沒有答案就老實說沒查到。{answer_in}）"""
+今天是{today}。根據資料，用一到兩句短句口語回答主人的問題，數字要正確。
+每筆資料前面是它的日期。股價、比分、新聞這類會變的事，要說出是哪一天的資料；日期不明或太舊，就說只查到舊資料，不要當成現在的情況。
+資料裡沒有答案就老實說沒查到，不要自己補充。{answer_in}）"""
 
 _FAILED = """（主人問：{question}
 你想上網查，但是沒有查到。用一句話老實告訴主人，不要猜答案。{answer_in}）"""
@@ -96,7 +98,10 @@ def from_facts(question: str, facts: Optional[str]) -> str:
     if facts is None:
         return _FAILED.format(question=question, answer_in=_answer_in(question))
     return _FACTS.format(
-        question=question, facts=facts, answer_in=_answer_in(question)
+        question=question,
+        facts=facts,
+        today=f"{datetime.now():%Y-%m-%d}",
+        answer_in=_answer_in(question),
     )
 
 
