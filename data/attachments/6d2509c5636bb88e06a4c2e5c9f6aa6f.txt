@@ -1,0 +1,2 @@
+INFO     logs_job_d1284003-ce0d-4541-b890-cad753bbc2df:test_bg_job_register.py:93 working
+INFO     logs_job_d1284003-ce0d-4541-b890-cad753bbc2df:bg_job_register.py:102 Job 'test' completed successfully
