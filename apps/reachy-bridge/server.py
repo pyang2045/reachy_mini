@@ -105,7 +105,12 @@ class BridgeState:
         )
         self.voice_chat.start()
 
-        self.face_tracker = FaceTracker(self.mini, self.mixer, self.emotion_playing)
+        self.face_tracker = FaceTracker(
+            self.mini,
+            self.mixer,
+            self.emotion_playing,
+            hearing=lambda: self.voice_chat.is_hearing,
+        )
         self.face_tracker.start()
 
         init_buddy(

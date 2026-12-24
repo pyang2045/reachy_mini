@@ -12,6 +12,8 @@ describes the hooks, the reaction gates and the `/buddy` commands.
   unless you say its name. After 10 minutes with nobody seen or heard it stops listening, until
   it sees someone. `POST /voice-chat/stop` turns the microphone off until `/voice-chat/start`
   or a restart.
+- **Seeing.** It follows your face. When it loses you, or hears someone it cannot see, it
+  glances around, mostly upwards, before turning back to the front.
 - **Emotion.** Each sentence carries one of twelve emotions, which sets both the tone of
   voice and a gesture that starts as that sentence is heard.
 - **Idle life.** Left alone it breathes, glances about and slowly changes mood: bored after

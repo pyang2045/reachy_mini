@@ -33,6 +33,7 @@ REST_AFTER = 10 * 60.0  # stop listening once nobody was seen or heard this long
 LOOKUP_PATIENCE = 10.0  # then say that nothing was found
 AUDIO_LINGER = 5.0  # keep the audio device open this long after the last use
 TURN_CHECK_TIMEOUT = 0.3
+MIC_CHECK = 8.0  # warn when the microphone gives nothing for this long
 MAX_UTTERANCE = 30 * SAMPLE_RATE
 
 
@@ -84,6 +85,8 @@ class VoiceChat:
         self._audio_lock = threading.Lock()
         self._audio_open = False
         self._audio_used = 0.0
+        self._mic_since = 0.0  # when the microphone last gave sound, or opened
+        self._mic: Optional[bool] = None  # None: not known yet
         self._cancel = threading.Event()  # cancels the reply in progress
         self._jobs = 0
         self._jobs_lock = threading.Lock()
@@ -463,6 +466,8 @@ class VoiceChat:
                 # One pipeline carries both microphone and speaker.
                 self._mini.media.start_playing()
                 self._audio_open = True
+                self._mic_since = self._clock()
+                self._mic = None
 
     def _close_idle_audio(self) -> None:
         with self._audio_lock:
@@ -527,6 +532,25 @@ class VoiceChat:
         while self._mini.media.get_audio_sample() is not None:
             pass
 
+    def _check_microphone(self, sample: Optional[Any]) -> None:
+        """Log when the microphone starts working, or gives only silence.
+
+        A real microphone always has some noise, so exact zeros mean a fault.
+        """
+        now = self._clock()
+        if sample is not None and np.any(sample):
+            if self._mic is not True:
+                logger.info(
+                    "Voice chat: microphone working after %.1f s", now - self._mic_since
+                )
+            self._mic, self._mic_since = True, now
+        elif self._mic is not False and now - self._mic_since > MIC_CHECK:
+            logger.warning(
+                "Voice chat: the microphone gives %s",
+                "no data" if sample is None else "only silence",
+            )
+            self._mic = False
+
     def _listen_step(self, turns: TurnTaker) -> None:
         if self._leaving and not self.busy:
             logger.info("Voice chat: resting")
@@ -536,6 +560,7 @@ class VoiceChat:
 
         self._open_audio()
         sample = self._mini.media.get_audio_sample()
+        self._check_microphone(sample)
         if sample is None:
             self._stop.wait(0.005)
             return

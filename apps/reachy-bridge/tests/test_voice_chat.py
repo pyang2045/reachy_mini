@@ -414,3 +414,16 @@ def test_ordinary_replies_do_not_look_anything_up(make_chat):
     wait_for(lambda: chat.turn_count == 1)
 
     assert not models.asked_aside
+
+
+def test_a_microphone_without_sound_is_reported(caplog):
+    now = [0.0]
+    chat = VoiceChat(None, FakeMixer(), Mood(), lambda: None, clock=lambda: now[0])
+    with caplog.at_level("INFO"):
+        for now[0] in range(20):
+            chat._check_microphone(np.zeros((160, 2)))
+        chat._check_microphone(np.full((160, 2), 1e-4))
+
+    said = [r.message for r in caplog.records]
+    assert len(said) == 2
+    assert "only silence" in said[0] and "working" in said[1]

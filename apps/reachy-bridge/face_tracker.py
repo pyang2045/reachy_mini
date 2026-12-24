@@ -5,13 +5,15 @@ import math
 import threading
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 import mediapipe as mp
 import numpy as np
 from reachy_mini import ReachyMini
 
-from pet.motion import MotionMixer
+from pet.emotions import Pose, pose
+from pet.motion import MotionMixer, to_head
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,58 @@ _LEFT_EAR = 234
 _RIGHT_EAR = 454
 
 
+class FaceSearch:
+    """Where to look when nobody is in view.
+
+    First it waits where the face was, then it glances around, mostly upwards:
+    the robot sits on a desk, so a face is usually above the level view.
+    """
+
+    HOLD = 2.0
+    GLANCE = 1.8
+    AGAIN_AFTER = 20.0  # shortest time between searches started by a voice
+    GLANCES = (
+        pose(pitch=-20),
+        pose(pitch=-20, yaw=25, body=15),
+        pose(pitch=-20, yaw=-25, body=-15),
+        pose(pitch=-8),
+    )
+
+    def __init__(self) -> None:
+        """Start idle."""
+        self._began: float | None = None
+        self._ended = float("-inf")
+
+    @property
+    def active(self) -> bool:
+        """Whether a search is going on."""
+        return self._began is not None
+
+    def begin(self, now: float, hold: bool = True) -> None:
+        """Start searching, after waiting a moment if `hold`."""
+        self._began = now if hold else now - self.HOLD
+
+    def heard(self, now: float) -> None:
+        """Search because someone out of view is talking."""
+        if not self.active and now - self._ended > self.AGAIN_AFTER:
+            self.begin(now, hold=False)
+
+    def found(self, now: float) -> None:
+        """End the search where the head is."""
+        self._began = None
+        self._ended = now
+
+    def look(self, now: float) -> Pose | None:
+        """Return where to look now, or None to stay put. Ends by itself."""
+        if self._began is None or now < self._began + self.HOLD:
+            return None
+        i = int((now - self._began - self.HOLD) / self.GLANCE)
+        if i < len(self.GLANCES):
+            return self.GLANCES[i]
+        self.found(now)
+        return pose()
+
+
 def _ensure_model() -> str:
     """Download the FaceLandmarker model if not already cached."""
     if not MODEL_PATH.exists():
@@ -84,6 +138,7 @@ class FaceTracker:
         mini: ReachyMini,
         mixer: MotionMixer,
         emotion_playing: threading.Event,
+        hearing: Callable[[], bool] = lambda: False,
         smoothing_alpha: float = 0.4,
         face_lost_timeout: float = 1.0,
         detection_confidence: float = 0.5,
@@ -92,6 +147,8 @@ class FaceTracker:
         self.mini = mini
         self.mixer = mixer
         self.emotion_playing = emotion_playing
+        self._hearing = hearing
+        self._search = FaceSearch()
         self.smoothing_alpha = smoothing_alpha
         self.face_lost_timeout = face_lost_timeout
         self.detection_confidence = detection_confidence
@@ -143,6 +200,7 @@ class FaceTracker:
         self.face_detected = False
         self.looking_at_camera = False
         self.gaze_confidence = 0.0
+        self.mixer.look_away()
         logger.info("FaceTracker disabled")
 
     @property
@@ -249,6 +307,7 @@ class FaceTracker:
             last_face_time = 0.0
             frame_count = 0
             fps_start = time.monotonic()
+            self._search.begin(fps_start, hold=False)
 
             while not self._stop.is_set():
                 # Wait if disabled
@@ -315,6 +374,8 @@ class FaceTracker:
 
                     self.face_detected = True
                     last_face_time = now
+                    if self._search.active:
+                        self._search.found(now)
 
                     # Analyze gaze if blendshapes and transformation matrix available
                     if (
@@ -365,11 +426,9 @@ class FaceTracker:
                                 nose.x, nose.y, e,
                             )
                     elif self._was_tracking:
-                        # Gaze lost (debounced) — return to default position
+                        # Looking elsewhere, but still here: keep them in view.
                         self._was_tracking = False
-                        self._smooth_body_yaw = 0.0
-                        logger.info("Gaze lost (debounced), returning to default position")
-                        self.mixer.look_away()
+                        logger.info("Gaze lost (debounced), staying put")
 
                 elif self.face_detected and (now - last_face_time > self.face_lost_timeout):
                     was_looking = self.looking_at_camera
@@ -379,13 +438,17 @@ class FaceTracker:
                     self._raw_gaze = False
                     if was_looking:
                         logger.info("Gaze lost (face disappeared)")
-                    if self._was_tracking:
-                        self._was_tracking = False
-                        self._smooth_body_yaw = 0.0
-                        logger.info("Face lost, returning to default position")
-                        self.mixer.look_away()
-                    else:
-                        logger.info("Face lost")
+                    self._was_tracking = False
+                    self._smooth_body_yaw = 0.0
+                    logger.info("Face lost, searching")
+                    self._search.begin(now)
+
+                if not self.face_detected:
+                    if self._hearing():
+                        self._search.heard(now)
+                    target = self._search.look(now)
+                    if target is not None:
+                        self.mixer.look(to_head(target), float(target[8]))
 
                 # Target ~30 Hz
                 time.sleep(0.033)
