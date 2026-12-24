@@ -60,6 +60,9 @@ def main() -> None:
 
     print("\nTimes are from the end of your sentence to the first sound, without")
     print("the 0.22 s pause that tells the pet you have stopped.")
+    noise = np.random.default_rng(0).normal(0, 0.01, 2 * SAMPLE_RATE)
+    print(f"\n  Heard in plain noise: {models.transcribe(noise.astype(np.float32))!r}")
+
     system = script.system_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY)
     for question in QUESTIONS:
         spoken = _voice(models, question, "calm")

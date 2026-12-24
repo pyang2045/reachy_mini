@@ -31,11 +31,14 @@ describes the hooks, the reaction gates and the `/buddy` commands.
 
 1. A small speech detector on the CPU notices a 0.22 s pause.
 2. A turn model judges from the sound whether the sentence is over. If not, the pet waits
-   for up to 1 s of silence, so thinking pauses are not cut off.
+   for 0.7 s of silence, so thinking pauses are not cut off.
 3. The whole utterance is transcribed.
 4. The language model streams. Its cache keeps the conversation, so only new words are
    processed.
 5. The first clause goes to the voice as soon as it is complete, and plays as it is made.
+
+On an M4 Pro Mac mini, `pet.check` measured 0.44 to 0.91 s from the pause to the first
+sound (2026-12-24, before later prompt changes). Your own voice on the robot may differ.
 
 `GET /voice-chat/status` reports `last_reply_ms`, from the end of your sentence to the
 first sound. While it thinks, the robot tilts its head, which hides some of the wait.

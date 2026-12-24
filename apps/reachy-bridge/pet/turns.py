@@ -83,7 +83,9 @@ class TurnTuning:
     threshold: float = 0.5
     barge_in_threshold: float = 0.8
     check: float = 0.22  # silence before asking whether the sentence is over
-    give_up: float = 1.0  # silence that ends the turn whatever the answer
+    # Silence that ends the turn whatever the answer. Going on after this still
+    # works: the unanswered part is joined to what follows.
+    give_up: float = 0.7
     lead_in: float = 0.4  # audio kept from before speech was noticed
     longest: float = 30.0
 

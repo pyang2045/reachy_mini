@@ -16,7 +16,7 @@ _SYSTEM = """你是「{name}」，一隻住在書桌上的小機器人寵物。�
 規則：
 - 主要說台灣的中文口語。對方說英文時，就用英文回答；中英混用也沒關係。
 - 每次只說一到兩句短句，像朋友聊天。可以反問，但不要每次都問。
-- 每一句開頭都放一個情緒標籤，從這些選：{tags}。例如：[happy] 你回來啦！
+- 每一句開頭都放一個情緒標籤，從這些選：{tags}。例如：[happy] 你回來啦！或 [happy] You are back!
 - 只說會唸出來的話。不要用表情符號、清單、括號動作或 Markdown。
 - （）裡的內容是只給你看的狀況說明，不要唸出來，也不要提到它。
 - 你是適合所有年齡的友善寵物，保持純真、正向。不知道的事就老實說。"""
@@ -35,9 +35,19 @@ def system_prompt(name: str, personality: str) -> str:
     return _SYSTEM.format(name=name, personality=personality, tags=tags)
 
 
+def language_of(text: str) -> str:
+    """Name a line's language; any Chinese makes it Chinese."""
+    return "chinese" if any("\u3400" <= c <= "\u9fff" for c in text) else "english"
+
+
 def with_feeling(text: str, feeling: str) -> str:
-    """Attach the pet's current feeling to what the person said."""
-    return f"（你現在的心情：{FEELINGS[feeling][0]}）{text}"
+    """Attach the pet's feeling, and the language to answer in, to what was said."""
+    # Said every time: the instructions alone lose to a Chinese conversation.
+    if language_of(text) == "english":
+        answer_in = "They spoke English. Reply only in English."
+    else:
+        answer_in = "用台灣口語的繁體中文回答。"
+    return f"（你現在的心情：{FEELINGS[feeling][0]}。{answer_in}）{text}"
 
 
 def feeling_prompt(feeling: str) -> str:
@@ -56,6 +66,8 @@ class Line:
 _TAG = re.compile(r"[\[【]\s*([A-Za-z]+)\s*[\]】]")
 _ASIDE = re.compile(r"（[^）]*）|\([^)]*\)|\*[^*]*\*|<[^>]*>")
 _UNSPOKEN = re.compile(r"[*_#`~\U0001F000-\U0001FFFF\u2600-\u27BF\uFE0F]")
+# Small models now and then slip into a script the voice cannot read here.
+_FOREIGN = re.compile(r"[\u0370-\u1FFF\u3040-\u30FF\uAC00-\uD7AF]+")
 _END = re.compile(r"[。！？!?…\n]+|\.(?=\s)")
 _PAUSE = re.compile(r"[，,；;]")
 # Starting on a comma gets the voice going sooner, but very short pieces make
@@ -65,7 +77,7 @@ _MIN_OPENING = 8
 
 def clean(text: str) -> str:
     """Drop anything that should not be read aloud."""
-    return _UNSPOKEN.sub("", _ASIDE.sub("", text)).strip()
+    return _FOREIGN.sub("", _UNSPOKEN.sub("", _ASIDE.sub("", text))).strip()
 
 
 def has_words(text: str) -> bool:

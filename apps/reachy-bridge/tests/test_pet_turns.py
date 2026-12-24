@@ -29,18 +29,18 @@ def test_a_mid_sentence_pause_waits_longer():
     turns = taker(finished=lambda a: False)
     turns.feed(audio(1.0, 0.9), False)
 
-    assert turns.feed(audio(0.8, 0.0), False) is None
-    assert turns.feed(audio(0.5, 0.0), False) is not None
+    assert turns.feed(audio(0.6, 0.0), False) is None
+    assert turns.feed(audio(0.3, 0.0), False) is not None
 
 
 def test_talking_again_after_a_pause_continues_the_turn():
     turns = taker(finished=lambda a: False)
     turns.feed(audio(1.0, 0.9), False)
-    turns.feed(audio(0.6, 0.0), False)
+    turns.feed(audio(0.5, 0.0), False)
     assert turns.feed(audio(1.0, 0.9), False) is None
     utterance = turns.feed(audio(1.5, 0.0), False)
 
-    assert len(utterance) / SAMPLE_RATE > 3.0
+    assert len(utterance) / SAMPLE_RATE > 2.8
 
 
 def test_clicks_are_not_speech():

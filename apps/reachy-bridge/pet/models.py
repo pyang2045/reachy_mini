@@ -8,11 +8,13 @@ is called from the voice service's model thread.
 import logging
 import os
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 
 from .emotions import DEFAULT_EMOTION, EMOTIONS
+from .script import language_of
 from .turns import SAMPLE_RATE, Audio
 
 logger = logging.getLogger(__name__)
@@ -34,9 +36,22 @@ MAX_CONVERSATION_TOKENS = 6000
 VOICE_STYLE = "年輕活潑的少女聲線，自然的日常聊天語氣"
 
 
-def language_of(text: str) -> str:
-    """Name the voice model's language for a line; any Chinese makes it Chinese."""
-    return "chinese" if any("\u3400" <= c <= "\u9fff" for c in text) else "english"
+# Words the listening model otherwise takes for others that sound alike.
+HOTWORDS = ("寫程式", "程式", "bug", "Claude Code", "Reachy")
+
+
+def fetch(repo: str) -> Path:
+    """Return the model's local folder, downloading what is missing.
+
+    The models are public, so no login is sent: an expired one on this machine
+    would make even public downloads fail.
+    """
+    from huggingface_hub import snapshot_download
+
+    if (local := Path(repo).expanduser()).is_dir():
+        return local
+    logger.info("Pet: loading %s", repo)
+    return Path(snapshot_download(repo, token=False))
 
 
 class LocalModels:
@@ -49,14 +64,10 @@ class LocalModels:
         from mlx_audio.vad import load as load_vad
         from mlx_lm import load as load_llm
 
-        logger.info("Pet: loading %s", TURN_MODEL)
-        self._turn = load_vad(TURN_MODEL)
-        logger.info("Pet: loading %s", ASR_MODEL)
-        self._asr = load_stt(ASR_MODEL)
-        logger.info("Pet: loading %s", LLM_MODEL)
-        self._llm, self._tokenizer = load_llm(LLM_MODEL)[:2]
-        logger.info("Pet: loading %s", TTS_MODEL)
-        self._tts = load_tts(TTS_MODEL)
+        self._turn = load_vad(fetch(TURN_MODEL))
+        self._asr = load_stt(fetch(ASR_MODEL))
+        self._llm, self._tokenizer = load_llm(str(fetch(LLM_MODEL)))[:2]
+        self._tts = load_tts(fetch(TTS_MODEL))
 
         self._cache: Optional[list[Any]] = None
         self._cached_tokens = 0
@@ -80,7 +91,9 @@ class LocalModels:
 
     def transcribe(self, audio: Audio) -> str:
         """Return what was said, in Chinese, English or a mix."""
-        return str(self._asr.generate(audio, max_tokens=256).text).strip()
+        return str(
+            self._asr.generate(audio, max_tokens=256, hotwords=list(HOTWORDS)).text
+        ).strip()
 
     def _tokens(self, messages: list[dict[str, str]]) -> list[int]:
         rendered = self._tokenizer.apply_chat_template(
@@ -103,7 +116,7 @@ class LocalModels:
                 self._tokenizer,
                 tokens,
                 max_tokens=max_tokens,
-                sampler=make_sampler(temp=0.7, top_p=0.9),
+                sampler=make_sampler(temp=0.6, top_p=0.8),
                 prompt_cache=cache,
             )
         )

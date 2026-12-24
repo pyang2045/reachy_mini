@@ -1,8 +1,7 @@
 import pytest
 
 from pet.emotions import EMOTIONS
-from pet.models import language_of
-from pet.script import Line, ReplyReader, system_prompt
+from pet.script import Line, ReplyReader, language_of, system_prompt, with_feeling
 
 
 def read(text, size=1):
@@ -66,3 +65,12 @@ def test_the_prompt_offers_every_emotion():
 def test_mixed_lines_use_the_chinese_voice():
     assert language_of("這個 bug 好難") == "chinese"
     assert language_of("good morning") == "english"
+
+
+def test_each_turn_asks_for_the_language_that_was_spoken():
+    assert "Reply only in English" in with_feeling("How are you?", "calm")
+    assert "繁體中文" in with_feeling("這個 bug 好難", "calm")
+
+
+def test_stray_scripts_are_not_read_aloud():
+    assert read("[happy] 今天สวัสดี天氣好。") == [Line("happy", "今天天氣好。")]
