@@ -37,6 +37,25 @@ MIC_CHECK = 8.0  # warn when the microphone gives nothing for this long
 MAX_UTTERANCE = 30 * SAMPLE_RATE
 
 
+def microphone_name(media: Any) -> str:
+    """Say which microphone the SDK opened.
+
+    It quietly takes the computer's default one when it cannot find the robot's.
+    """
+    pipeline = getattr(media.audio, "_pipeline", None)
+    if pipeline is None:
+        return "unknown microphone"
+    sources = pipeline.iterate_sources()
+    names = set()
+    while (item := sources.next())[1] is not None:
+        names.add(item[1].get_factory().get_name())
+    if "autoaudiosrc" in names:
+        return "the computer's default microphone, not the robot's"
+    if names & {"osxaudiosrc", "pulsesrc", "alsasrc", "wasapi2src"}:
+        return "the robot's microphone"
+    return "unknown microphone"
+
+
 class VoiceUnavailable(RuntimeError):
     """The local models are not loaded, so the pet cannot speak or think."""
 
@@ -87,6 +106,7 @@ class VoiceChat:
         self._audio_used = 0.0
         self._mic_since = 0.0  # when the microphone last gave sound, or opened
         self._mic: Optional[bool] = None  # None: not known yet
+        self.microphone: Optional[str] = None
         self._cancel = threading.Event()  # cancels the reply in progress
         self._jobs = 0
         self._jobs_lock = threading.Lock()
@@ -112,6 +132,7 @@ class VoiceChat:
             detector = self._load_detector()
             models = self._load_models()
             self._speaker = Speaker(self._mini.media, VOICE_RATE, self._clock)
+            self.microphone = microphone_name(self._mini.media)
         except Exception as e:
             # The pet still moves and tracks faces without its voice.
             self.error = f"{type(e).__name__}: {e}"
@@ -122,7 +143,7 @@ class VoiceChat:
             target=self._listen, args=(detector,), daemon=True
         )
         self._listener.start()
-        logger.info("Voice chat ready")
+        logger.info("Voice chat ready, using %s", self.microphone)
         if not self._off:
             self._open()
 
