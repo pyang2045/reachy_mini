@@ -109,3 +109,18 @@ def test_a_new_name_is_taken_out_of_the_reply(size):
 def test_a_calm_mood_is_not_mentioned():
     assert "平靜" not in with_feeling("你好", "calm")
     assert "寂寞" in with_feeling("你好", "lonely")
+
+
+def test_an_aside_with_commas_is_not_spoken():
+    reader = ReplyReader()
+    lines = []
+    for piece in ["[calm] （頭微微垂下，天線輕輕", "搖晃，看著你）", "好，我安靜。"]:
+        lines += reader.feed(piece)
+    lines += reader.finish()
+    assert [line.text for line in lines] == ["好，我安靜。"]
+
+
+def test_a_line_does_not_start_with_the_comma_after_a_mark():
+    reader = ReplyReader()
+    lines = reader.feed("[name: 老闆]，以後就這樣囉！") + reader.finish()
+    assert [line.text for line in lines] == ["以後就這樣囉！"]

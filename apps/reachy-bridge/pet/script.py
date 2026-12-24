@@ -237,6 +237,8 @@ _VOLUME = re.compile(
 _UNKNOWN = re.compile(r"[\[【]\s*[A-Za-z_]+\s*[:：][^\]】]*[\]】]")
 _OPEN = re.compile(r"[\[【][^\]】]{0,100}$")
 _ASIDE = re.compile(r"（[^）]*）|\([^)]*\)|\*[^*]*\*|<[^>]*>")
+# One that has not ended yet.
+_ASIDE_OPEN = re.compile(r"（[^）]*$")
 _UNSPOKEN = re.compile(r"[*_#`~\U0001F000-\U0001FFFF\u2600-\u27BF\uFE0F]")
 # Small models now and then slip into a script the voice cannot read here.
 _FOREIGN = re.compile(r"[\u0370-\u1FFF\u3040-\u30FF\uAC00-\uD7AF]+")
@@ -306,10 +308,16 @@ class ReplyReader:
         tag = _TAG.match(self._buffer.lstrip())
         lead = len(self._buffer) - len(self._buffer.lstrip())
         start = lead + tag.end() if tag else 0
-        if (end := _END.search(self._buffer, start)) is not None:
+        # Nor an aside, or its second half would be read aloud.
+        if (aside := _ASIDE_OPEN.search(self._buffer, start)) and len(
+            self._buffer
+        ) - aside.start() < 100:
+            return None
+        words = _ASIDE.sub(lambda m: " " * len(m[0]), self._buffer)
+        if (end := _END.search(words, start)) is not None:
             return end.end() if end.end() < len(self._buffer) else None
         if self._opening:
-            for pause in _PAUSE.finditer(self._buffer, start):
+            for pause in _PAUSE.finditer(words, start):
                 if len(clean(self._buffer[start : pause.start()])) >= _MIN_OPENING:
                     return pause.end()
         # A new tag starts a new line even without punctuation.
@@ -321,7 +329,8 @@ class ReplyReader:
         for tag in _TAG.finditer(piece):
             if tag[1].lower() in EMOTIONS:
                 self._emotion = tag[1].lower()
-        text = clean(_UNKNOWN.sub("", _TAG.sub("", _OPEN.sub("", piece))))
+        # What followed a mark may start with its comma.
+        text = clean(_UNKNOWN.sub("", _TAG.sub("", _OPEN.sub("", piece)))).lstrip("，,、；;。 ")
         if not has_words(text):
             return []
         self._opening = False

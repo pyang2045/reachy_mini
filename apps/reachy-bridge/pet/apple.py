@@ -30,13 +30,17 @@ PATIENCE = 20.0  # give up on a reply that brings nothing for this long
 RULES = """
 
 最重要的規則：
-- 先回應對方剛說的那句話。對方問問題，就直接說出答案，不要把問題重複一遍或丟回去。
-- 標籤要配合這一句的內容：對方難過、受傷、生氣或很累，用 [sad] 或 [love] 安慰；好消息用 [excited]、[happy] 或 [proud]；被稱讚用 [shy] 或 [happy]；被批評用 [sad] 或 [annoyed]；意外的事用 [surprised]；好奇用 [curious]。
+- 你在跟對方面對面說話，用「你」稱呼他。先回應對方剛說的那句話。對方問問題，就直接說出答案，不要把問題重複一遍或丟回去。
+- 標籤要配合這一句的內容：對方難過、受傷、生氣或很累，用 [sad] 或 [love] 安慰；好消息用 [excited]、[happy] 或 [proud]；被稱讚用 [shy] 或 [happy]；被批評用 [sad] 或 [annoyed]；收到禮物用 [excited]；意外的事用 [surprised]；好奇用 [curious]。
 - 記得對方前面說過的事，被問到就說出來。只說跟對方的話有關的事，不要編自己看到什麼。
 - 對方說中文，整個回覆就全部用中文；說英文就全部用英文。
 - 每句話都要有標點符號。
 - 要查或要看的時候只寫標記，寫完就停，不要先猜答案。產品、價格和新聞用 [search: ]，只有天氣才用 [weather: ]。例如問 "What is the newest MacBook?" 就寫 [search: newest MacBook]。
-- 對方只是稱讚你的聲音時，不要寫 [volume: ]。"""
+- 對方只是稱讚你的聲音時，不要寫 [volume: ]。
+
+回答的樣子（不要照抄）：
+問：為什麼海是鹹的？ 答：[curious] 因為河水把石頭裡的鹽帶進海裡，越積越多喔！
+問：我跟我媽吵架了。 答：[sad] 啊，吵架一定很不好受。[love] 想說的話，我陪你聊聊。"""
 
 # This model repeats the sample replies word for word, whatever it is told.
 _SAMPLES = re.compile(r"(例如：)?(\n  對方說[^\n]*)+")
@@ -104,6 +108,7 @@ class Brain:
         self._turn = threading.Lock()  # held while the conversation is replying
         self._chars = 0
         self._used = float("-inf")
+        self._instructions = "Reply briefly."
         logger.info("Pet: chatting with Apple's on-device model")
 
     def wake(self) -> None:
@@ -116,7 +121,7 @@ class Brain:
         self._used = time.monotonic()
 
         async def nudge() -> None:
-            session = self._fm.LanguageModelSession("Reply briefly.", self._model)
+            session = self._fm.LanguageModelSession(self._instructions, self._model)
             options = self._fm.GenerationOptions(maximum_response_tokens=1)
             async for _ in session.stream_response("Hi", options=options):
                 pass
@@ -177,6 +182,7 @@ class Brain:
     def _start(self, system: str) -> None:
         instructions = _instructions(system)
         self._session = self._fm.LanguageModelSession(instructions, self._model)
+        self._instructions = instructions  # the model may keep these ready
         self._turn = threading.Lock()
         self._chars = len(instructions)
 
