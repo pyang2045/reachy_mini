@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from face_tracker import Aim, FaceSearch, FaceTracker, Views
+from face_tracker import Aim, FaceSearch, FaceTracker, Face, Faces
 from pet.emotions import pose
 from pet.motion import to_head, to_pose
 
@@ -92,32 +92,21 @@ def test_the_view_is_the_latest_picture():
     assert tracker.view() == "tracked"
 
 
-def test_every_part_of_the_picture_is_searched_when_nobody_is_known():
-    views = Views()
-    covered = np.zeros((720, 1280), bool)
-    for _ in Views.squares(1280, 720):
-        left, top, side = views.next(1280, 720)
-        assert left >= 0 and top >= 0 and left + side <= 1280 and top + side <= 720
-        covered[top : top + side, left : left + side] = True
-    assert covered.all()
+@pytest.fixture
+def faces(monkeypatch):
+    monkeypatch.setattr("face_tracker.cv2.FaceDetectorYN", SimpleNamespace(create=lambda *a: None))
+    return Faces()
 
 
-def test_a_known_face_gets_a_closer_look_until_it_is_gone():
-    views = Views()
-    views.next(1280, 720)
-    assert views.seen(1200, 100, 60)
-    left, top, side = views.next(1280, 720)
-    assert side < 300 and left <= 1200 <= left + side <= 1280 and top <= 100
-    for _ in range(Views.MISSES):
-        views.missed()
-    assert views.next(1280, 720) in Views.squares(1280, 720)
+def test_the_largest_clear_face_is_followed_first(faces):
+    small, large, doubtful = Face(100, 100, 50), Face(600, 300, 90), Face(900, 300, 200)
+    assert faces.choose([(small, 0.9), (large, 0.8), (doubtful, 0.5)]) == large
 
 
-def test_only_somebody_closer_takes_over():
-    views = Views()
-    views.next(1280, 720)
-    views.seen(640, 360, 100)
-    while views.next(1280, 720)[2] != 720:
-        views.missed() if views._checking else views.seen(640, 360, 100)
-    assert not views.seen(200, 360, 90)
-    assert views.seen(200, 360, 200)
+def test_it_stays_with_a_face_unless_somebody_is_clearly_closer(faces):
+    faces._last = Face(600, 300, 90)
+    same, other, closer = Face(620, 310, 85), Face(200, 300, 100), Face(200, 300, 150)
+    assert faces.choose([(same, 0.45), (other, 0.9)]) == same
+    assert faces.choose([(same, 0.45), (closer, 0.9)]) == closer
+    assert faces.choose([(Face(100, 100, 85), 0.45)]) is None
+    assert faces.choose([(same, 0.3)]) is None
