@@ -12,6 +12,8 @@ import mediapipe as mp
 import numpy as np
 from reachy_mini import ReachyMini
 
+from pet.motion import MotionMixer
+
 logger = logging.getLogger(__name__)
 
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task"
@@ -80,6 +82,7 @@ class FaceTracker:
     def __init__(
         self,
         mini: ReachyMini,
+        mixer: MotionMixer,
         emotion_playing: threading.Event,
         *,
         smoothing_alpha: float = 0.4,
@@ -90,6 +93,7 @@ class FaceTracker:
     ) -> None:
         """Set up idle state; nothing connects until started."""
         self.mini = mini
+        self.mixer = mixer
         self.emotion_playing = emotion_playing
         self.smoothing_alpha = smoothing_alpha
         self.face_lost_timeout = face_lost_timeout
@@ -352,7 +356,7 @@ class FaceTracker:
                                 nose.x, nose.y,
                                 math.degrees(body_yaw),
                             )
-                            self.mini.set_target(head=pose, body_yaw=body_yaw)
+                            self.mixer.look(pose, body_yaw)
                         except Exception as e:
                             logger.warning(
                                 "IK failed: raw=(%.0f,%.0f) clamped=(%d,%d) frame=%dx%d "
@@ -366,10 +370,7 @@ class FaceTracker:
                         self._was_tracking = False
                         self._smooth_body_yaw = 0.0
                         logger.info("Gaze lost (debounced), returning to default position")
-                        try:
-                            self.mini.goto_target(head=np.eye(4), body_yaw=0.0, duration=0.5)
-                        except Exception:
-                            logger.debug("goto_target failed", exc_info=True)
+                        self.mixer.look_away()
 
                 elif self.face_detected and (now - last_face_time > self.face_lost_timeout):
                     was_looking = self.looking_at_camera
@@ -385,10 +386,7 @@ class FaceTracker:
                         self._was_tracking = False
                         self._smooth_body_yaw = 0.0
                         logger.info("Face lost, returning to default position")
-                        try:
-                            self.mini.goto_target(head=np.eye(4), body_yaw=0.0, duration=0.5)
-                        except Exception:
-                            logger.debug("goto_target failed", exc_info=True)
+                        self.mixer.look_away()
                     else:
                         logger.info("Face lost")
 

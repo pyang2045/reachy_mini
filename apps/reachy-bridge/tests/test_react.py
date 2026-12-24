@@ -94,22 +94,15 @@ def test_transcript_tail_handles_none():
     assert read_transcript_tail(None) == ""
 
 
-class FakeClient:
-    """Minimal fake Gemini client for testing hatch_persona."""
-
-    def __init__(self, text):
-        self._text = text
-        self.models = self
-
-    def generate_content(self, **kwargs):
-        """Return a fake response with the configured text."""
-        return type("R", (), {"text": self._text})()
+def answering(text):
+    """Stand in for the local model with a fixed answer."""
+    return lambda system, prompt: text
 
 
 def test_hatch_returns_persona_from_valid_json():
-    client = FakeClient(json.dumps({"name": "Pip", "personality": "dry"}))
+    think = answering(json.dumps({"name": "Pip", "personality": "dry"}))
 
-    result = hatch_persona(client)
+    result = hatch_persona(think)
 
     assert result is not None
     assert result.name == "Pip"
@@ -117,23 +110,23 @@ def test_hatch_returns_persona_from_valid_json():
 
 
 def test_hatch_returns_none_on_empty_name():
-    client = FakeClient(json.dumps({"name": "  ", "personality": "dry"}))
+    think = answering(json.dumps({"name": "  ", "personality": "dry"}))
 
-    result = hatch_persona(client)
+    result = hatch_persona(think)
 
     assert result is None
 
 
 def test_hatch_returns_none_on_empty_personality():
-    client = FakeClient(json.dumps({"name": "Pip", "personality": "  "}))
+    think = answering(json.dumps({"name": "Pip", "personality": "  "}))
 
-    result = hatch_persona(client)
+    result = hatch_persona(think)
 
     assert result is None
 
 
 def test_hatch_truncates_overlong_fields():
-    client = FakeClient(
+    think = answering(
         json.dumps(
             {
                 "name": "x" * 50,
@@ -142,7 +135,7 @@ def test_hatch_truncates_overlong_fields():
         )
     )
 
-    result = hatch_persona(client)
+    result = hatch_persona(think)
 
     assert result is not None
     assert len(result.name) == 32
@@ -150,27 +143,20 @@ def test_hatch_truncates_overlong_fields():
 
 
 def test_hatch_returns_none_on_malformed_json():
-    client = FakeClient("{garbage")
+    think = answering("{garbage")
 
-    result = hatch_persona(client)
+    result = hatch_persona(think)
 
     assert result is None
 
 
-def test_generation_leaves_room_for_thinking_tokens():
-    client = FakeClient(json.dumps({"line": "hm", "mood": "idle"}))
-    seen = {}
-    original = client.models.generate_content
+def test_reaction_is_read_despite_text_around_the_json():
+    think = answering('Sure!\n```json\n{"line": "哇，綠燈了", "mood": "success"}\n```')
 
-    def record(**kwargs):
-        seen.update(kwargs)
-        return original(**kwargs)
-
-    client.models = type("M", (), {"generate_content": staticmethod(record)})()
-
-    assert generate_reaction(client, PERSONA, Signal("pet"), "") == ("hm", "idle")
-    # A cap near the visible answer's size gets spent on thinking instead.
-    assert seen["config"].max_output_tokens >= 1024
+    assert generate_reaction(think, PERSONA, Signal("pet"), "") == (
+        "哇，綠燈了",
+        "success",
+    )
 
 
 def test_every_reason_has_a_plain_language_blurb():

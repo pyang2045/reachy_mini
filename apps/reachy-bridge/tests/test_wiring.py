@@ -1,12 +1,19 @@
 import runpy
 import threading
+import time
+from concurrent.futures import Future
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 import server
 from buddy.react import MOODS
+from pet.emotions import EMOTIONS
+from pet.motion import MotionMixer
 from routes import EMOTION_CATEGORIES, PlayRequest
+from voice_chat import VoiceUnavailable
 
 
 def test_import_server_succeeds():
@@ -80,40 +87,100 @@ def test_buddy_status_reports_dormant_shape_when_service_not_started(client):
 def test_buddy_moods_match_the_bridge_emotion_categories():
     # A mood the worker cannot resolve would speak with no body language.
     assert set(MOODS) == set(EMOTION_CATEGORIES)
+    assert set(server.VOICE_EMOTIONS) == set(EMOTION_CATEGORIES)
+    assert set(server.VOICE_EMOTIONS.values()) <= set(EMOTIONS)
 
 
-def test_emotion_still_plays_when_speech_generation_fails(monkeypatch):
-    class FakeMini:
-        def __init__(self):
-            self.moves = []
+class FakeMove:
+    duration = 0.1
+    sound_path = None
 
-        def play_move(self, move, **kwargs):
-            self.moves.append(move)
+    def evaluate(self, t):
+        return np.eye(4), [0.0, 0.0], 0.0
 
-        def goto_target(self, *args, **kwargs):
-            pass
 
-    class FakeEmotions:
-        def get(self, name):
-            return name
+class FakeVoice:
+    """Speaks for as long as `spoken` is unset."""
 
-    def broken_speech(text):
+    busy = False
+    ready = True
+
+    def __init__(self, unavailable=False):
+        self.said = []
+        self.spoken = Future()
+        self._unavailable = unavailable
+
+    def say(self, text, emotion):
+        if self._unavailable:
+            raise VoiceUnavailable("not installed")
+        self.said.append((text, emotion))
+        return self.spoken
+
+
+@pytest.fixture
+def bridge():
+    state = server.BridgeState()
+    state.mini = SimpleNamespace(media=None, set_target=lambda **kwargs: None)
+    state.mixer = MotionMixer(state.mini)
+    state.mixer._thread = threading.Thread(target=state.mixer._run, daemon=True)
+    state.mixer._thread.start()
+    state.emotions = SimpleNamespace(get=lambda name: FakeMove())
+    yield state
+    state.mixer.stop()
+
+
+def test_the_robot_moves_while_it_is_still_talking(bridge):
+    bridge.voice_chat = FakeVoice()
+    request = PlayRequest(emotion="curious1", tts_text="hello", category="attention")
+    worker = threading.Thread(target=bridge._perform, args=(request, "curious1"))
+    worker.start()
+    deadline = time.monotonic() + 2
+    while not bridge.mixer.playing_move and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+    assert bridge.mixer.playing_move
+    assert not bridge.voice_chat.spoken.done()
+    assert bridge.voice_chat.said == [("hello", "curious")]
+
+    bridge.voice_chat.spoken.set_result(None)
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert not bridge.emotion_playing.is_set()
+
+
+def test_emotion_still_plays_when_there_is_no_voice_at_all(bridge, monkeypatch):
+    def no_say(text):
         raise RuntimeError("no TTS engine")
 
-    monkeypatch.setattr(server, "generate_speech", broken_speech)
-    state = server.BridgeState()
-    state.mini, state.emotions, state.running = FakeMini(), FakeEmotions(), True
-    worker = threading.Thread(target=state._worker, daemon=True)
-    worker.start()
-    try:
-        state.queue.put(PlayRequest(emotion="curious1", tts_text="hello"))
-        state.queue.join()
-    finally:
-        state.running = False
-        worker.join(timeout=5)
+    monkeypatch.setattr(server, "tts_local", no_say)
+    bridge.voice_chat = FakeVoice(unavailable=True)
+    played = []
+    play = bridge.mixer.play
+    bridge.mixer.play = lambda move: played.append(move) or play(move)
 
-    assert state.mini.moves == ["curious1"]
-    assert not state.emotion_playing.is_set()
+    bridge._perform(PlayRequest(emotion="curious1", tts_text="hello"), "curious1")
+
+    assert len(played) == 1
+    assert not bridge.emotion_playing.is_set()
+
+
+def test_the_pet_never_falls_back_to_the_robotic_voice(bridge, monkeypatch):
+    monkeypatch.setattr(
+        server, "tts_local", lambda text: pytest.fail("used the fallback voice")
+    )
+    bridge.voice_chat = FakeVoice(unavailable=True)
+
+    bridge._perform(PlayRequest(tts_text="hi", event="buddy"), None)
+
+
+def test_a_feeling_is_spoken_in_one_line(bridge, monkeypatch):
+    monkeypatch.setattr(server, "load_persona", lambda: None)
+    voice = bridge.voice_chat = FakeVoice()
+    voice.think = lambda system, prompt: "[sad] 好安靜喔。[happy] 還有第二句。"
+
+    bridge._share_feeling("lonely")
+
+    assert voice.said == [("好安靜喔。", "sad")]
 
 
 @pytest.mark.parametrize(

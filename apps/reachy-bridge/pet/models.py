@@ -1,0 +1,166 @@
+"""The pet's ears, brain and voice: MLX models running on this Mac.
+
+Nothing here sends anything off the machine; the only network use is
+downloading the models once. MLX work must stay on one thread, so every method
+is called from the voice service's model thread.
+"""
+
+import logging
+import os
+from collections.abc import Iterator
+from typing import Any, Optional
+
+import numpy as np
+
+from .emotions import DEFAULT_EMOTION, EMOTIONS
+from .turns import SAMPLE_RATE, Audio
+
+logger = logging.getLogger(__name__)
+
+ASR_MODEL = os.environ.get("REACHY_PET_ASR", "mlx-community/Qwen3-ASR-0.6B-8bit")
+LLM_MODEL = os.environ.get("REACHY_PET_LLM", "mlx-community/Qwen3.5-4B-MLX-4bit")
+TTS_MODEL = os.environ.get(
+    "REACHY_PET_TTS", "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit"
+)
+TURN_MODEL = "mlx-community/smart-turn-v3"
+# Vivian is a bright young woman; Serena is softer.
+VOICE = os.environ.get("REACHY_PET_VOICE", "Vivian")
+
+VOICE_RATE = 24000
+# Seconds of speech per chunk: shorter starts sooner but costs more overhead.
+CHUNK_SECONDS = 0.24
+MAX_REPLY_TOKENS = 160
+MAX_CONVERSATION_TOKENS = 6000
+VOICE_STYLE = "年輕活潑的少女聲線，自然的日常聊天語氣"
+
+
+def language_of(text: str) -> str:
+    """Name the voice model's language for a line; any Chinese makes it Chinese."""
+    return "chinese" if any("\u3400" <= c <= "\u9fff" for c in text) else "english"
+
+
+class LocalModels:
+    """Loads the models and holds the running conversation."""
+
+    def __init__(self) -> None:
+        """Load everything, downloading what is missing."""
+        from mlx_audio.stt import load as load_stt
+        from mlx_audio.tts.utils import load_model as load_tts
+        from mlx_audio.vad import load as load_vad
+        from mlx_lm import load as load_llm
+
+        logger.info("Pet: loading %s", TURN_MODEL)
+        self._turn = load_vad(TURN_MODEL)
+        logger.info("Pet: loading %s", ASR_MODEL)
+        self._asr = load_stt(ASR_MODEL)
+        logger.info("Pet: loading %s", LLM_MODEL)
+        self._llm, self._tokenizer = load_llm(LLM_MODEL)[:2]
+        logger.info("Pet: loading %s", TTS_MODEL)
+        self._tts = load_tts(TTS_MODEL)
+
+        self._cache: Optional[list[Any]] = None
+        self._cached_tokens = 0
+        self._ended = True  # whether the last reply closed its own turn
+        self.warm_up()
+
+    def warm_up(self) -> None:
+        """Run each model once, so the first real reply is not the slow one."""
+        silence = np.zeros(SAMPLE_RATE, dtype=np.float32)
+        self.finished(silence)
+        self.transcribe(silence)
+        self.complete("Reply briefly.", "Hi", max_tokens=4)
+        for _ in self.speak("你好！", DEFAULT_EMOTION):
+            pass
+
+    def finished(self, audio: Audio) -> bool:
+        """Judge whether the speaker has finished their sentence."""
+        # The model looks at the last eight seconds.
+        recent = audio[-8 * SAMPLE_RATE :]
+        return bool(self._turn.predict_endpoint(recent, SAMPLE_RATE).prediction)
+
+    def transcribe(self, audio: Audio) -> str:
+        """Return what was said, in Chinese, English or a mix."""
+        return str(self._asr.generate(audio, max_tokens=256).text).strip()
+
+    def _tokens(self, messages: list[dict[str, str]]) -> list[int]:
+        rendered = self._tokenizer.apply_chat_template(
+            messages,
+            add_generation_prompt=True,
+            tokenize=False,
+            enable_thinking=False,
+        )
+        return list(self._tokenizer.encode(rendered, add_special_tokens=False))
+
+    def _stream(
+        self, tokens: list[int], max_tokens: int, cache: Optional[list[Any]] = None
+    ) -> Iterator[Any]:
+        from mlx_lm import stream_generate
+        from mlx_lm.sample_utils import make_sampler
+
+        return iter(
+            stream_generate(
+                self._llm,
+                self._tokenizer,
+                tokens,
+                max_tokens=max_tokens,
+                sampler=make_sampler(temp=0.7, top_p=0.9),
+                prompt_cache=cache,
+            )
+        )
+
+    def complete(self, system: str, prompt: str, max_tokens: int = 200) -> str:
+        """Answer a single prompt, outside the conversation."""
+        tokens = self._tokens(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ]
+        )
+        return "".join(r.text for r in self._stream(tokens, max_tokens)).strip()
+
+    def forget(self) -> None:
+        """Start the next reply as a new conversation."""
+        self._cache = None
+
+    def reply(self, system: str, text: str) -> Iterator[str]:
+        """Stream the next reply in the conversation.
+
+        The conversation stays in the model's cache, so each turn only
+        processes its new words. `system` is used when a conversation starts.
+        Closing the iterator early is safe: the cache then holds what had been
+        generated so far.
+        """
+        from mlx_lm.models.cache import make_prompt_cache
+
+        user = {"role": "user", "content": text}
+        if self._cache is None or self._cached_tokens > MAX_CONVERSATION_TOKENS:
+            self._cache = make_prompt_cache(self._llm)
+            self._cached_tokens = 0
+            tokens = self._tokens([{"role": "system", "content": system}, user])
+        else:
+            # Continue after the previous reply, closing its turn if it was cut.
+            closing = "\n" if self._ended else f"{self._tokenizer.eos_token}\n"
+            tokens = list(self._tokenizer.encode(closing, add_special_tokens=False))
+            tokens += self._tokens([user])
+
+        self._cached_tokens += len(tokens)
+        self._ended = False
+        for response in self._stream(tokens, MAX_REPLY_TOKENS, self._cache):
+            self._cached_tokens += 1
+            self._ended = response.finish_reason == "stop"
+            yield response.text
+
+    def speak(self, text: str, emotion: str) -> Iterator[Audio]:
+        """Stream speech for one line, as 24 kHz mono audio."""
+        style = EMOTIONS.get(emotion, EMOTIONS[DEFAULT_EMOTION]).style
+        for result in self._tts.generate_custom_voice(
+            text=text,
+            speaker=VOICE,
+            language=language_of(text),
+            instruct=f"{VOICE_STYLE}，{style}",
+            stream=True,
+            streaming_interval=CHUNK_SECONDS,
+        ):
+            chunk = np.asarray(result.audio, dtype=np.float32).reshape(-1)
+            if chunk.size:
+                yield chunk

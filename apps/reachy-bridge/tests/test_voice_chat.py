@@ -1,0 +1,288 @@
+"""Whole conversations, with fake models and a fake robot but real threads."""
+
+import threading
+import time
+from collections import deque
+
+import numpy as np
+import pytest
+
+from pet.mood import Mood
+from pet.turns import FRAME, FRAME_SECONDS
+from voice_chat import AUDIO_LINGER, VoiceChat, VoiceUnavailable
+
+
+class FakeMedia:
+    """Delivers queued microphone audio and swallows speech."""
+
+    def __init__(self):
+        self.audio = self
+        self.mic = deque()
+        self.pushed = 0
+        self.cleared = 0
+        self.open = False
+
+    def start_playing(self):
+        self.open = True
+
+    def stop_recording(self):
+        self.open = False
+
+    def get_audio_sample(self):
+        assert self.open, "read the microphone while it was closed"
+        return self.mic.popleft() if self.mic else None
+
+    def get_output_audio_samplerate(self):
+        return 16000
+
+    def get_output_channels(self):
+        return 2
+
+    def push_audio_sample(self, samples):
+        self.pushed += len(samples)
+
+    def clear_player(self):
+        self.cleared += 1
+
+    def hear(self, seconds, level):
+        for _ in range(round(seconds / FRAME_SECONDS)):
+            self.mic.append(np.full((FRAME, 2), level, dtype=np.float32))
+
+
+class FakeMixer:
+    def __init__(self):
+        self.gestures = []
+        self.postures = []
+        self.cancelled = 0
+
+    def express(self, emotion, at=None):
+        self.gestures.append(emotion)
+
+    def set_posture(self, name):
+        self.postures.append(name)
+
+    def cancel_gestures(self):
+        self.cancelled += 1
+
+
+class FakeModels:
+    def __init__(self, answer="[happy] 你好呀！[curious] 你在做什麼？", line_seconds=0.1):
+        self.answer = answer
+        self.line_seconds = line_seconds
+        self.heard = []
+        self.asked = []
+        self.spoken = []
+        self.forgotten = 0
+        self.threads = set()
+        self.think_gate = threading.Event()
+        self.think_gate.set()
+
+    def finished(self, audio):
+        return True
+
+    def transcribe(self, audio):
+        self.threads.add(threading.get_ident())
+        self.heard.append(len(audio) / 16000)
+        self.think_gate.wait(5)
+        return "哈囉"
+
+    def reply(self, system, text):
+        self.threads.add(threading.get_ident())
+        self.asked.append(text)
+        yield from self.answer
+
+    def complete(self, system, prompt):
+        self.threads.add(threading.get_ident())
+        return "thought"
+
+    def forget(self):
+        self.forgotten += 1
+
+    def speak(self, text, emotion):
+        self.threads.add(threading.get_ident())
+        self.spoken.append((emotion, text))
+        for _ in range(max(1, round(self.line_seconds / 0.1))):
+            yield np.zeros(2400, dtype=np.float32)
+
+
+class FakeDetector:
+    def __call__(self, frame):
+        return float(frame[0])
+
+    def reset(self):
+        pass
+
+
+class Robot:
+    media: FakeMedia
+
+
+def wait_for(condition, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def make_chat():
+    chats = []
+
+    def make(**options):
+        robot = Robot()
+        robot.media = FakeMedia()
+        models = FakeModels(**options)
+        chat = VoiceChat(
+            robot,
+            FakeMixer(),
+            Mood(),
+            lambda: None,
+            load_models=lambda: models,
+            load_detector=FakeDetector,
+        )
+        chat.start()
+        wait_for(lambda: chat.ready)
+        chats.append(chat)
+        return chat, robot.media, models
+
+    yield make
+    for chat in chats:
+        chat.shutdown()
+
+
+def start_quietly(chat):
+    """Start a session without the greeting."""
+    chat._last_chat = time.monotonic()
+    chat.start_session()
+    wait_for(lambda: chat.is_listening)
+
+
+def test_a_spoken_exchange(make_chat):
+    chat, media, models = make_chat()
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert "哈囉" in models.asked[0]
+    assert models.spoken == [("happy", "你好呀！"), ("curious", "你在做什麼？")]
+    assert chat._mixer.gestures == ["happy", "curious"]
+    assert "listening" in chat._mixer.postures
+    assert media.pushed > 0
+    assert chat.last_reply_ms < 1000
+    # MLX is not safe to call from several threads.
+    assert len(models.threads) == 1
+
+
+def test_it_greets_someone_new_but_not_again_right_away(make_chat):
+    chat, media, models = make_chat()
+    chat.start_session()
+    wait_for(lambda: chat.turn_count == 1)
+    chat.pause_session()
+    wait_for(lambda: not chat.session_active)
+    chat.start_session()
+    wait_for(lambda: chat.is_listening)
+    time.sleep(0.1)
+
+    assert len(models.asked) == 1
+
+
+def test_talking_over_the_pet_stops_it(make_chat):
+    chat, media, models = make_chat(line_seconds=5.0)
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.is_speaking)
+    media.hear(0.6, 0.95)
+    wait_for(lambda: chat.is_hearing)
+
+    assert media.cleared >= 1
+    assert not chat.is_speaking
+    assert chat._mixer.cancelled
+
+
+def test_words_said_before_a_pause_are_not_lost(make_chat):
+    chat, media, models = make_chat()
+    models.think_gate.clear()
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.3, 0.0)
+    wait_for(lambda: len(models.heard) == 1)
+    media.hear(1.0, 0.9)
+    wait_for(lambda: chat.is_hearing)
+    models.think_gate.set()
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert len(models.asked) == 1
+    assert models.heard[-1] > 2.0
+
+
+def test_looking_away_lets_the_pet_finish(make_chat):
+    chat, media, models = make_chat(line_seconds=0.4)
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.is_speaking)
+    chat.pause_session()
+    wait_for(lambda: not chat.session_active)
+
+    assert media.cleared == 0
+    assert len(models.spoken) == 2
+
+
+def test_noise_without_words_is_ignored(make_chat):
+    chat, media, models = make_chat()
+    models.transcribe = lambda audio: "。"
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat._unanswered is None and not chat.busy and not media.mic)
+
+    assert models.asked == []
+
+
+def test_a_requested_line_ends_when_it_has_been_heard(make_chat):
+    chat, media, models = make_chat(line_seconds=0.3)
+    began = time.monotonic()
+    chat.say("早安", "happy").result(timeout=5)
+
+    assert time.monotonic() - began >= 0.25
+    assert not chat.busy
+
+
+def test_the_microphone_closes_when_nobody_is_there(make_chat, monkeypatch):
+    chat, media, models = make_chat()
+    monkeypatch.setattr("voice_chat.AUDIO_LINGER", 0.1)
+    start_quietly(chat)
+    assert media.open
+    chat.pause_session()
+    wait_for(lambda: not media.open)
+    assert AUDIO_LINGER > 1
+
+
+def test_thinking_leaves_the_pet_free(make_chat):
+    chat, _, _ = make_chat()
+
+    assert chat.think("s", "p") == "thought"
+    assert not chat.busy
+
+
+def test_a_missing_model_leaves_a_silent_pet():
+    def broken():
+        raise ImportError("no mlx here")
+
+    robot = Robot()
+    robot.media = FakeMedia()
+    chat = VoiceChat(
+        robot, FakeMixer(), Mood(), lambda: None, broken, FakeDetector
+    )
+    chat.start()
+    wait_for(lambda: chat.error is not None)
+
+    chat.start_session()
+    assert not chat.session_active
+    assert "no mlx here" in chat.error
+    with pytest.raises(VoiceUnavailable):
+        chat.say("hi")
+    chat.shutdown()

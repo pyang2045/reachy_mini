@@ -1,0 +1,94 @@
+# Reachy Pet Mode: Voice Chat, Emotions and Idle Life
+
+Pet mode is buddy mode with a voice you can talk to. This page covers what changed
+from the [buddy mode design](2026-08-11-reachy-buddy-mode-design.md), which still
+describes the hooks, the reaction gates and the `/buddy` commands.
+
+## What it does
+
+- **Chat.** Look at the robot and talk, in Chinese, English or a mix. It answers in a
+  sentence or two. You can interrupt it. When you look away it finishes its sentence and
+  stops listening.
+- **Emotion.** Each sentence carries one of twelve emotions, which sets both the tone of
+  voice and a gesture that starts as that sentence is heard.
+- **Idle life.** Left alone it breathes, glances about and slowly changes mood: bored after
+  20 minutes without a chat, lonely after an hour, sleepy at night, happier or sadder with
+  what it hears. About every 20 to 30 minutes, if someone is in view, it says how it feels. After 15
+  minutes with nobody around it dozes off.
+
+## Decisions
+
+| Question | Choice | Why |
+|---|---|---|
+| Where the voice runs | On the Mac, not a cloud service | The user's choice. Audio and transcripts stay on the machine |
+| Pipeline | Separate listening, thinking and speaking models, streamed | Emotion tags can steer both voice and motion, and each part can be swapped |
+| Voice | Qwen3-TTS, voice "Vivian" | Natural, youthful female voice that speaks both languages and takes a style per line |
+| Emotion signal | A `[tag]` before each sentence | Arrives with the words, so there is no second model call |
+| Idle feelings | A small mood model in plain code | Free, predictable and testable. The language model only words the spoken lines |
+| Claude Code reactions | Moved from Gemini to the same local model | Otherwise transcripts would still go to Google |
+
+## How a reply gets out quickly
+
+1. A small speech detector on the CPU notices a 0.22 s pause.
+2. A turn model judges from the sound whether the sentence is over. If not, the pet waits
+   for up to 1 s of silence, so thinking pauses are not cut off.
+3. The whole utterance is transcribed.
+4. The language model streams. Its cache keeps the conversation, so only new words are
+   processed.
+5. The first clause goes to the voice as soon as it is complete, and plays as it is made.
+
+`GET /voice-chat/status` reports `last_reply_ms`, from the end of your sentence to the
+first sound. While it thinks, the robot tilts its head, which hides some of the wait.
+
+If you carry on talking before the answer starts, both parts are heard as one sentence.
+
+## Motion
+
+`MotionMixer` is the only code that drives the motors. It adds gaze, posture, breathing and
+gestures at 50 Hz, limits range and speed, and blends recorded moves in and out. The daemon
+adds a sway that follows the voice. Before this, face tracking stopped whenever the robot
+spoke, and moves waited for speech to end.
+
+## Code
+
+| File | Job |
+|---|---|
+| `pet/emotions.py` | The emotions: gesture, vocal style, effect on mood |
+| `pet/motion.py` | `MotionMixer` |
+| `pet/mood.py` | `Mood`, and `IdleLife`, which decides when to stir or speak |
+| `pet/turns.py` | Speech detection and turn taking |
+| `pet/script.py` | The pet's instructions, and splitting replies into lines |
+| `pet/models.py` | The MLX models. All calls stay on one thread |
+| `pet/speaker.py` | Streams audio to the robot and tracks what has been heard |
+| `voice_chat.py` | Ties them into a conversation |
+
+## Setup
+
+Needs an Apple Silicon Mac with macOS 15 or later. From `apps/reachy-bridge`:
+
+```bash
+pip install -r requirements.txt
+python -m pet.check --samples ~/Desktop/pet-voices   # downloads models, times them
+```
+
+| Variable | Default | Use |
+|---|---|---|
+| `REACHY_PET_VOICE` | `Vivian` | `Serena` is softer |
+| `REACHY_PET_SPEAK_MINUTES` | `20` | Shortest gap between spoken feelings; `0` for never |
+| `REACHY_PET_LLM` / `_TTS` / `_ASR` | see `pet/models.py` | Use other MLX models |
+
+`/buddy off` stops all unprompted speech. Chat still works.
+
+## Failure behaviour
+
+- Models missing or not a Mac: the pet still moves, tracks faces and idles.
+  `/voice-chat/status` gives the reason.
+- Notices from the older emotion hook, such as "I need your approval", fall back to macOS
+  `say` in that case. The pet's own lines never do.
+
+## Known limits
+
+- The voices are mainland Mandarin. The wording is asked to be Taiwanese.
+- A person must be looking at the robot to start a chat; there is no wake word.
+- Interrupting relies on the robot's echo cancellation. If it interrupts itself, raise
+  `barge_in` or `barge_in_threshold` in `TurnTuning`.

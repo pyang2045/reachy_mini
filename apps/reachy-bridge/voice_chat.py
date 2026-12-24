@@ -1,357 +1,416 @@
-"""Gaze-triggered voice chat with Gemini Live API — bidirectional audio streaming."""
+"""Live voice chat with the pet, running entirely on this machine.
 
-import asyncio
+Two threads do the work. The listening thread reads the microphone and decides
+whose turn it is. The model thread hears, thinks and speaks; every model call
+goes through it. Replies stream: the first words play while the rest is still
+being written, and each line's gesture starts as that line is heard.
+"""
+
 import logging
-import os
 import threading
-from math import gcd
+import time
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, Optional
 
 import numpy as np
-import scipy.signal
-from reachy_mini import ReachyMini
+
+from buddy.state import Persona
+from pet import script
+from pet.models import VOICE_RATE, LocalModels
+from pet.mood import Mood
+from pet.motion import MotionMixer
+from pet.speaker import Speaker
+from pet.turns import SAMPLE_RATE, SpeechDetector, TurnTaker
 
 logger = logging.getLogger(__name__)
 
-GEMINI_MODEL = "gemini-2.5-flash-native-audio-preview-12-2025"
-SYSTEM_PROMPT = (
-    "You are Reachy Mini, a small expressive robot. "
-    "Keep responses to 1-2 sentences. Be friendly and curious."
-)
-GEMINI_OUTPUT_SAMPLE_RATE = 24000
+GREET_AFTER = 5 * 60.0  # greet again only after this long without a chat
+FORGET_AFTER = 15 * 60.0  # start a new conversation after this long
+AUDIO_LINGER = 5.0  # keep the audio device open this long after the last use
+TURN_CHECK_TIMEOUT = 0.3
+MAX_UTTERANCE = 30 * SAMPLE_RATE
 
 
-def _resample_factors(from_sr: int, to_sr: int) -> tuple[int, int]:
-    """Compute up/down factors for polyphase resampling."""
-    g = gcd(from_sr, to_sr)
-    return to_sr // g, from_sr // g  # (up, down)
+class VoiceUnavailable(RuntimeError):
+    """The local models are not loaded, so the pet cannot speak or think."""
 
 
 class VoiceChat:
-    """Manages voice conversation sessions using Gemini Live API for streaming audio.
+    """The pet's voice: conversations, and lines spoken on request."""
 
-    Supports pause/resume: gaze unlock pauses the mic but keeps the WebSocket
-    connection alive so Gemini retains conversation context. Gaze lock resumes.
-    """
+    def __init__(
+        self,
+        mini: Any,
+        mixer: MotionMixer,
+        mood: Mood,
+        persona: Callable[[], Optional[Persona]],
+        load_models: Callable[[], Any] = LocalModels,
+        load_detector: Callable[[], Any] = SpeechDetector,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Set up idle state; nothing loads until start()."""
+        self._mini = mini
+        self._mixer = mixer
+        self._mood = mood
+        self._persona = persona
+        self._load_models = load_models
+        self._load_detector = load_detector
+        self._clock = clock
 
-    def __init__(self, mini: ReachyMini, emotion_playing: threading.Event) -> None:
-        """Set up idle state; nothing connects until started."""
-        self.mini = mini
-        self.emotion_playing = emotion_playing
+        self._models: Optional[Any] = None
+        self._speaker: Optional[Speaker] = None
+        self._worker = ThreadPoolExecutor(1, thread_name_prefix="pet-models")
+        self._listener: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._listening = threading.Event()
+        self._leaving = False  # nobody is looking, but the pet is mid-reply
+        self._audio_lock = threading.Lock()
+        self._audio_open = False
+        self._audio_used = 0.0
+        self._cancel = threading.Event()  # cancels the reply in progress
+        self._jobs = 0
+        self._jobs_lock = threading.Lock()
+        self._last_chat: Optional[float] = None
+        # Speech whose answer has not started: if the person was only pausing,
+        # it is joined to what they say next.
+        self._unanswered: Optional[Any] = None
 
-        # Session state (read by status endpoint)
-        self.session_active = False
-        self.is_paused = False
-        self.is_listening = False
+        self.error: Optional[str] = None
+        self.is_hearing = False
         self.is_thinking = False
-        self.is_speaking = False
         self.turn_count = 0
+        self.last_reply_ms: Optional[int] = None
 
-        self._stop_session = threading.Event()
-        self._paused = threading.Event()  # set = paused, clear = active
-        self._session_thread: threading.Thread | None = None
-        self._client = None
+    # -- Lifecycle ---------------------------------------------------------
 
-    def _ensure_client(self):
-        """Lazy-init the Gemini client from GEMINI_API_KEY env var."""
-        if self._client is not None:
+    def start(self) -> None:
+        """Load the models in the background, then start listening."""
+        self._worker.submit(self._load)
+
+    def _load(self) -> None:
+        try:
+            detector = self._load_detector()
+            models = self._load_models()
+            self._speaker = Speaker(self._mini.media, VOICE_RATE, self._clock)
+        except Exception as e:
+            # The pet still moves and tracks faces without its voice.
+            self.error = f"{type(e).__name__}: {e}"
+            logger.error("Voice chat unavailable: %s", self.error)
             return
-        api_key = os.environ.get("GEMINI_API_KEY")
-        if not api_key:
-            raise RuntimeError("GEMINI_API_KEY environment variable not set")
-        from google import genai
+        self._models = models
+        self._listener = threading.Thread(
+            target=self._listen, args=(detector,), daemon=True
+        )
+        self._listener.start()
+        logger.info("Voice chat ready")
 
-        self._client = genai.Client(api_key=api_key)
+    def shutdown(self) -> None:
+        """Stop everything for good."""
+        self._stop.set()
+        self.stop_session()
+        if self._listener:
+            self._listener.join(timeout=2.0)
+        self._worker.shutdown(wait=False, cancel_futures=True)
+
+    # -- Session control (gaze and REST) ------------------------------------
 
     def start_session(self) -> None:
-        """Start or resume a voice chat session (called on gaze lock)."""
-        if self.session_active and self._paused.is_set():
-            # Resume existing session
-            logger.info("Voice chat: resuming session")
-            self._paused.clear()
-            self.is_paused = False
-            self.is_listening = True
-            try:
-                self.mini.media.start_recording()
-            except Exception as e:
-                logger.error("Voice chat: failed to resume recording: %s", e)
+        """Start listening (called on gaze lock)."""
+        self._leaving = False
+        if self._listening.is_set() or self._models is None:
             return
-
-        if self.session_active:
-            return
-
-        logger.info("Voice chat: starting new session")
-        self._stop_session.clear()
-        self._paused.clear()
-        self.session_active = True
-        self.is_paused = False
-        self.turn_count = 0
-        self._session_thread = threading.Thread(target=self._run_session, daemon=True)
-        self._session_thread.start()
+        logger.info("Voice chat: listening")
+        now = self._clock()
+        rested = self._last_chat is None or now - self._last_chat > GREET_AFTER
+        self._listening.set()
+        if rested and not self.busy:
+            self._begin_reply(lambda: script.GREETING_NOTE, now)
 
     def pause_session(self) -> None:
-        """Pause the session (called on gaze unlock). Keeps Gemini connection alive."""
-        if not self.session_active or self._paused.is_set():
-            return
-        logger.info("Voice chat: pausing session (keeping connection)")
-        self._paused.set()
-        self.is_paused = True
-        self.is_listening = False
-        self.is_speaking = False
-        self.emotion_playing.clear()
-        # Clear any buffered speaker audio
-        self.mini.media.audio.clear_output_buffer()
-        try:
-            self.mini.media.stop_recording()
-        except Exception:
-            pass
+        """Stop listening once the pet finishes its sentence (gaze unlock)."""
+        if self._listening.is_set():
+            self._leaving = True
 
     def stop_session(self) -> None:
-        """Fully stop and tear down the session."""
-        if not self.session_active:
-            return
-        logger.info("Voice chat: stopping session")
-        self._stop_session.set()
-        self._paused.clear()
-        self.session_active = False
-        self.is_paused = False
-        self.is_listening = False
-        self.is_thinking = False
-        self.is_speaking = False
+        """Stop listening and talking right away."""
+        self._listening.clear()
+        self._leaving = False
+        self.interrupt()
 
-    def _run_session(self) -> None:
-        """Run the async session in a new event loop on this thread."""
+    @property
+    def session_active(self) -> bool:
+        """Whether the pet is listening for its person."""
+        return self._listening.is_set()
+
+    @property
+    def is_paused(self) -> bool:
+        """Whether the pet has a voice but is not listening."""
+        return self._models is not None and not self._listening.is_set()
+
+    @property
+    def is_speaking(self) -> bool:
+        """Whether speech is playing."""
+        return self._speaker is not None and self._speaker.talking
+
+    @property
+    def is_listening(self) -> bool:
+        """Whether the microphone is being listened to."""
+        return self._listening.is_set() and self._audio_open
+
+    @property
+    def busy(self) -> bool:
+        """Whether the pet is hearing, thinking or speaking right now."""
+        return self.is_hearing or self._jobs > 0 or self.is_speaking
+
+    @property
+    def ready(self) -> bool:
+        """Whether the models are loaded."""
+        return self._models is not None
+
+    # -- Work for the model thread ------------------------------------------
+
+    def _submit(self, job: Callable[[], Any]) -> "Future[Any]":
+        def counted() -> Any:
+            # Counted down before the result is visible, so whoever waited for
+            # it does not find the pet still busy.
+            try:
+                return job()
+            finally:
+                self._job_done()
+
+        with self._jobs_lock:
+            self._jobs += 1
         try:
-            self._ensure_client()
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(self._session_loop())
-        except Exception as e:
-            logger.error("Voice chat: session error: %s", e)
+            future = self._worker.submit(counted)
+        except RuntimeError:
+            self._job_done()
+            raise
+        future.add_done_callback(lambda f: self._job_done() if f.cancelled() else None)
+        return future
+
+    def _job_done(self) -> None:
+        with self._jobs_lock:
+            self._jobs -= 1
+
+    def say(self, text: str, emotion: str = "calm") -> "Future[None]":
+        """Speak a line; the future ends when it has been heard."""
+        if self._models is None:
+            raise VoiceUnavailable(self.error or "still loading")
+        cancel = self._cancel
+
+        def job() -> None:
+            self._mixer.set_posture("neutral")  # wake up to talk
+            self._speak(script.Line(emotion, script.clean(text)), cancel)
+            while self.is_speaking and not cancel.is_set():
+                time.sleep(0.02)
+
+        return self._submit(job)
+
+    def think(self, system: str, prompt: str, timeout: float = 30.0) -> str:
+        """Answer a prompt with the local language model."""
+        models = self._models
+        if models is None:
+            raise VoiceUnavailable(self.error or "still loading")
+        future = self._submit(lambda: models.complete(system, prompt))
+        try:
+            return str(future.result(timeout=timeout))
         finally:
-            self.session_active = False
-            self.is_paused = False
-            self.is_listening = False
-            self.is_speaking = False
-            logger.info("Voice chat: session ended (turns=%d)", self.turn_count)
+            future.cancel()
 
-    async def _session_loop(self) -> None:
-        """Connect to Gemini Live API and stream audio bidirectionally.
+    def interrupt(self) -> None:
+        """Cut off whatever is being said or prepared."""
+        self._cancel.set()
+        self._cancel = threading.Event()
+        if self._speaker is not None and self.is_speaking:
+            self._speaker.silence()
+        self._mixer.cancel_gestures()
 
-        Auto-reconnects when the 15-minute session limit is reached,
-        as long as the session hasn't been fully stopped.
-        """
-        from google.genai import types
+    def _begin_reply(self, hear: Callable[[], str], stopped_at: float) -> None:
+        cancel = self._cancel
+        self._submit(lambda: self._reply(hear, stopped_at, cancel))
 
-        config = types.LiveConnectConfig(
-            response_modalities=["AUDIO"],
-            system_instruction=SYSTEM_PROMPT,
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore")
-                )
-            ),
-        )
-
-        # Ensure speaker output stream is open
-        if not hasattr(self.mini.media.audio, '_output_stream') or self.mini.media.audio._output_stream is None:
-            self.mini.media.audio.start_playing()
-
-        first_connect = True
-
-        while not self._stop_session.is_set():
-            try:
-                async with self._client.aio.live.connect(
-                    model=GEMINI_MODEL, config=config
-                ) as session:
-                    if first_connect:
-                        logger.info("Voice chat: connected to Gemini Live API")
-                    else:
-                        logger.info("Voice chat: reconnected to Gemini Live API (new session)")
-
-                    # Start mic recording (or restart after reconnect)
-                    if not self._paused.is_set():
-                        self.mini.media.start_recording()
-                        self.is_listening = True
-
-                    # Greet on first connect, acknowledge reconnect after
-                    if first_connect:
-                        await session.send_client_content(
-                            turns=types.Content(
-                                role="user",
-                                parts=[types.Part(text="Someone just looked at you. Say a brief, friendly greeting.")],
-                            ),
-                            turn_complete=True,
-                        )
-                        first_connect = False
-                    else:
-                        await session.send_client_content(
-                            turns=types.Content(
-                                role="user",
-                                parts=[types.Part(text="We got disconnected briefly. Continue our conversation naturally.")],
-                            ),
-                            turn_complete=True,
-                        )
-
-                    # Run send and receive concurrently
-                    send_task = asyncio.create_task(self._send_audio(session))
-                    receive_task = asyncio.create_task(self._receive_audio(session))
-
-                    # Wait until stop or connection drops
-                    done, pending = await asyncio.wait(
-                        [send_task, receive_task],
-                        return_when=asyncio.FIRST_EXCEPTION,
-                    )
-
-                    # If stop was requested, cancel and exit
-                    if self._stop_session.is_set():
-                        for task in pending:
-                            task.cancel()
-                        for task in done | pending:
-                            try:
-                                await task
-                            except (asyncio.CancelledError, Exception):
-                                pass
-                        break
-
-                    # Connection dropped — cancel remaining tasks before reconnect
-                    for task in pending:
-                        task.cancel()
-                    for task in done | pending:
-                        try:
-                            await task
-                        except (asyncio.CancelledError, Exception):
-                            pass
-
-                    # Clean up before reconnect
-                    self.is_speaking = False
-                    self.emotion_playing.clear()
-                    try:
-                        self.mini.media.stop_recording()
-                    except Exception:
-                        pass
-
-            except Exception as e:
-                if self._stop_session.is_set():
-                    break
-                logger.warning("Voice chat: connection error, reconnecting in 1s: %s", e)
-                await asyncio.sleep(1.0)
-
-        # Final cleanup
-        try:
-            self.mini.media.stop_recording()
-        except Exception:
-            pass
-        self.is_listening = False
-        self.emotion_playing.clear()
-        logger.info("Voice chat: disconnected from Gemini Live API")
-
-    async def _send_audio(self, session) -> None:
-        """Continuously read mic samples and send PCM to Gemini.
-
-        Pauses when session is paused (gaze lost). Resumes when gaze returns.
-        """
-        from google.genai import types
-
-        while not self._stop_session.is_set():
-            # While paused, just sleep — no mic reading or sending
-            if self._paused.is_set():
-                await asyncio.sleep(0.1)
-                continue
-
-            sample = self.mini.media.get_audio_sample()
-            if sample is None:
-                await asyncio.sleep(0.01)
-                continue
-
-            # Take first channel, ensure float32
-            if sample.ndim > 1:
-                mono = sample[:, 0]
-            else:
-                mono = sample
-            if mono.dtype != np.float32:
-                mono = mono.astype(np.float32) / 32768.0
-
-            # Convert float32 → 16-bit PCM bytes (Gemini Live API format)
-            pcm_int16 = np.clip(mono * 32767, -32768, 32767).astype(np.int16)
-            pcm_bytes = pcm_int16.tobytes()
-
-            await session.send_realtime_input(
-                audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
-            )
-
-    async def _receive_audio(self, session) -> None:
-        """Receive audio chunks from Gemini and push to speaker."""
-        output_sr = self.mini.media.get_output_audio_samplerate()
-        output_channels = self.mini.media.get_output_channels()
-
-        # Pre-compute polyphase resampling factors (24kHz→16kHz = 2:3)
-        need_resample = GEMINI_OUTPUT_SAMPLE_RATE != output_sr
-        if need_resample:
-            up, down = _resample_factors(GEMINI_OUTPUT_SAMPLE_RATE, output_sr)
-            logger.info("Voice chat: resampling %dHz→%dHz (up=%d, down=%d)",
-                        GEMINI_OUTPUT_SAMPLE_RATE, output_sr, up, down)
-
-        while not self._stop_session.is_set():
-            try:
-                async for response in session.receive():
-                    if self._stop_session.is_set():
-                        break
-
-                    if not response.server_content:
-                        continue
-
-                    # Skip playing audio while paused
-                    if self._paused.is_set():
-                        continue
-
-                    # Audio chunks from model
-                    if response.server_content.model_turn:
-                        for part in response.server_content.model_turn.parts:
-                            if part.inline_data and isinstance(part.inline_data.data, bytes):
-                                if not self.is_speaking:
-                                    self.is_speaking = True
-                                    self.emotion_playing.set()
-
-                                self._play_pcm_chunk(
-                                    part.inline_data.data,
-                                    output_sr, output_channels,
-                                    need_resample, up if need_resample else 0, down if need_resample else 0,
-                                )
-
-                    # Model finished its turn
-                    if response.server_content.turn_complete:
-                        self.turn_count += 1
-                        logger.info("Voice chat: turn %d complete", self.turn_count)
-                        self.is_speaking = False
-                        self.emotion_playing.clear()
-
-                    # Gemini cancelled its output (user interrupted)
-                    if response.server_content.interrupted:
-                        logger.info("Voice chat: interrupted by user")
-                        self.mini.media.audio.clear_output_buffer()
-                        self.is_speaking = False
-                        self.emotion_playing.clear()
-
-            except Exception as e:
-                if not self._stop_session.is_set():
-                    logger.error("Voice chat: receive error: %s", e)
-                break
-
-    def _play_pcm_chunk(
-        self, pcm_data: bytes,
-        output_sr: int, output_channels: int,
-        need_resample: bool, up: int, down: int,
+    def _reply(
+        self, hear: Callable[[], str], stopped_at: float, cancel: threading.Event
     ) -> None:
-        """Convert a Gemini PCM chunk and push to speaker buffer."""
-        audio_int16 = np.frombuffer(pcm_data, dtype=np.int16)
-        audio_f32 = audio_int16.astype(np.float32) / 32768.0
+        models = self._models
+        if models is None or cancel.is_set():
+            return
+        self.is_thinking = True
+        try:
+            text = hear()
+            if cancel.is_set():
+                return
+            if not script.has_words(text):
+                self._unanswered = None
+                return
+            now = self._clock()
+            if self._last_chat is not None and now - self._last_chat > FORGET_AFTER:
+                models.forget()
+            persona = self._persona()
+            system = script.system_prompt(
+                persona.name if persona else script.DEFAULT_NAME,
+                persona.personality if persona else script.DEFAULT_PERSONALITY,
+            )
+            prompt = script.with_feeling(text, self._mood.feeling())
+            self._last_chat = now
+            self._mood.note_chat()
 
-        # Polyphase resample (much faster than FFT-based resample)
-        if need_resample:
-            audio_f32 = scipy.signal.resample_poly(audio_f32, up, down)
+            reader = script.ReplyReader()
+            stream = models.reply(system, prompt)
+            first = True
+            try:
+                for piece in stream:
+                    if cancel.is_set():
+                        break
+                    for line in reader.feed(piece):
+                        self._speak(line, cancel, stopped_at if first else None)
+                        first = False
+            finally:
+                stream.close()
+            for line in reader.finish():
+                self._speak(line, cancel, stopped_at if first else None)
+                first = False
+            self.turn_count += 1
+        except Exception:
+            logger.exception("Voice chat: reply failed")
+        finally:
+            self.is_thinking = False
+            self._last_chat = self._clock()
 
-        # Expand mono to output channels
-        if output_channels > 1:
-            audio_f32 = np.tile(audio_f32[:, None], (1, output_channels))
+    def _speak(
+        self,
+        line: script.Line,
+        cancel: threading.Event,
+        stopped_at: Optional[float] = None,
+    ) -> None:
+        models, speaker = self._models, self._speaker
+        if models is None or speaker is None or cancel.is_set():
+            return
+        self._open_audio()
+        speech = models.speak(line.text, line.emotion)
+        started = False
+        try:
+            for chunk in speech:
+                if cancel.is_set():
+                    return
+                if not started:
+                    started = True
+                    self.is_thinking = False
+                    self._unanswered = None
+                    self._mixer.express(line.emotion, at=speaker.next_sound_at)
+                    self._mood.feel(line.emotion)
+                    if stopped_at is not None:
+                        self.last_reply_ms = int((self._clock() - stopped_at) * 1000)
+                        logger.info("Voice chat: replied in %d ms", self.last_reply_ms)
+                speaker.write(chunk)
+            speaker.end_line()
+        finally:
+            speech.close()
+            if cancel.is_set():
+                # A chunk may have slipped in after interrupt() cleared the queue.
+                speaker.silence()
 
-        self.mini.media.push_audio_sample(audio_f32)
+    # -- Listening -----------------------------------------------------------
+
+    def _open_audio(self) -> None:
+        with self._audio_lock:
+            self._audio_used = self._clock()
+            if not self._audio_open:
+                # One pipeline carries both microphone and speaker.
+                self._mini.media.start_playing()
+                self._audio_open = True
+
+    def _close_idle_audio(self) -> None:
+        with self._audio_lock:
+            if self.busy or self._listening.is_set():
+                self._audio_used = self._clock()
+            elif self._audio_open and self._clock() - self._audio_used > AUDIO_LINGER:
+                # Also stops the microphone: they share the pipeline.
+                self._mini.media.stop_recording()
+                self._audio_open = False
+
+    def _turn_finished(self, audio: Any) -> bool:
+        models = self._models
+        if models is None:
+            return False
+        check = self._worker.submit(lambda: models.finished(audio))
+        try:
+            return bool(check.result(timeout=TURN_CHECK_TIMEOUT))
+        except Exception:
+            # Busy or failing: fall back to waiting out the longer silence.
+            check.cancel()
+            return False
+
+    def _listen(self, detector: Any) -> None:
+        turns = TurnTaker(detector, self._turn_finished)
+        posture = ""
+        was_listening = False
+        while not self._stop.is_set():
+            try:
+                wanted = "neutral"
+                if self._listening.is_set():
+                    if not was_listening:
+                        was_listening = True
+                        posture = ""  # idle life may have changed it since
+                        self._discard_old_audio()
+                    self._listen_step(turns)
+                    if self.is_hearing:
+                        wanted = "listening"
+                    elif self.is_thinking:
+                        wanted = "thinking"
+                else:
+                    if was_listening:
+                        was_listening = False
+                        turns.reset()
+                        detector.reset()
+                        self.is_hearing = False
+                    self._close_idle_audio()
+                    self._stop.wait(0.05)
+                    if self.is_thinking:
+                        wanted = "thinking"
+                if wanted != posture:
+                    # Idle life owns the posture once the pet is at rest, so
+                    # only changes are sent.
+                    posture = wanted
+                    self._mixer.set_posture(wanted)
+            except Exception:
+                logger.exception("Voice chat: listening failed, retrying")
+                self._stop.wait(1.0)
+        self.is_hearing = False
+
+    def _discard_old_audio(self) -> None:
+        self._open_audio()
+        while self._mini.media.get_audio_sample() is not None:
+            pass
+
+    def _listen_step(self, turns: TurnTaker) -> None:
+        if self._leaving and not self.busy:
+            logger.info("Voice chat: resting")
+            self._leaving = False
+            self._listening.clear()
+            return
+
+        self._open_audio()
+        sample = self._mini.media.get_audio_sample()
+        if sample is None:
+            self._stop.wait(0.005)
+            return
+        mono = sample[:, 0] if sample.ndim > 1 else sample
+        utterance = turns.feed(np.asarray(mono, dtype=np.float32), self.is_speaking)
+
+        if turns.speaking and not self.is_hearing:
+            # They started talking: stop talking over them.
+            if self.is_speaking or self.is_thinking:
+                logger.info("Voice chat: interrupted")
+            self.interrupt()
+            self.is_hearing = True
+        if utterance is not None:
+            models = self._models
+            if self._unanswered is not None:
+                utterance = np.concatenate([self._unanswered, utterance])
+                utterance = utterance[-MAX_UTTERANCE:]
+            self._unanswered = heard = utterance
+            stopped_at = self._clock() - turns.last_silence
+            self._begin_reply(lambda: str(models.transcribe(heard)), stopped_at)
+            self.is_hearing = False

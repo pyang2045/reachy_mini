@@ -5,3 +5,4 @@ __pycache__/
 # MediaPipe model blobs — downloaded, not source
 *.task
 *.tflite
+*.onnx

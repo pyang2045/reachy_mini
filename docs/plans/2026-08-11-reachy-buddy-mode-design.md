@@ -1,5 +1,9 @@
 # Reachy Buddy Mode — Design
 
+> **Updated 2026-12-24.** Speech, language and motion have since been redesigned: see
+> [Reachy Pet Mode](2026-12-24-reachy-pet-voice-chat-design.md). Nothing goes to Gemini or
+> Google any more, so the engine, TTS and `GEMINI_API_KEY` sections below are history.
+
 ## Summary
 
 Reimplement Claude Code's removed `/buddy` companion feature using Reachy Mini as the

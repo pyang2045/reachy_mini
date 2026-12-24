@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from .react import (
+    Think,
     generate_reaction,
     hatch_persona,
     is_transcript,
@@ -36,7 +37,7 @@ class BuddyService:
         self,
         enqueue: Callable[[str, str], None],
         robot_busy: Callable[[], bool],
-        client_factory: Callable[[], Any],
+        think: Think,
         clock: Callable[[], float] = time.monotonic,
         rand: Callable[[], float] = random.random,
         persona_path: Path = BUDDY_PATH,
@@ -44,22 +45,12 @@ class BuddyService:
         """Wire the service to its injected dependencies."""
         self._enqueue = enqueue
         self._robot_busy = robot_busy
-        self._client_factory = client_factory
+        self._think = think
         self._clock = clock
         self._rand = rand
         self._persona_path = persona_path
-        self._client: Optional[Any] = None
         self._trackers: dict[str, SessionTracker] = {}
         self._governor = BuddyGovernor(clock=clock)
-
-    def _get_client(self) -> Optional[Any]:
-        if self._client is None:
-            try:
-                self._client = self._client_factory()
-            except Exception as e:
-                logger.warning(f"[buddy] no Gemini client: {e}")
-                return None
-        return self._client
 
     def _tracker(self, session_id: str) -> SessionTracker:
         self._evict_stale()
@@ -110,16 +101,13 @@ class BuddyService:
         project: Optional[str],
     ) -> str:
         try:
-            client = self._get_client()
-            if client is None:
-                return "gated"
             tail = ""
             if transcript_path:
                 if is_transcript(transcript_path, transcripts_root()):
                     tail = read_transcript_tail(transcript_path)
                 else:
                     logger.warning("[buddy] ignoring path outside the transcripts")
-            result = generate_reaction(client, persona, signal, tail, project)
+            result = generate_reaction(self._think, persona, signal, tail, project)
             if result is None:
                 return "gated"
             line, mood = result
@@ -149,11 +137,11 @@ class BuddyService:
         if existing is not None:
             return {"status": "already_hatched", "name": existing.name}
 
-        client = self._get_client()
-        if client is None:
-            return {"status": "error", "message": "Gemini client unavailable"}
-
-        persona = hatch_persona(client)
+        try:
+            persona = hatch_persona(self._think)
+        except Exception as e:
+            logger.warning(f"[buddy] hatch failed: {e}")
+            return {"status": "error", "message": f"local model unavailable: {e}"}
         if persona is None:
             return {"status": "error", "message": "hatch generation failed"}
 

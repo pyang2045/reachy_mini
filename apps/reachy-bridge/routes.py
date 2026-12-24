@@ -97,14 +97,18 @@ async def voice_chat_status() -> dict:
     """Get voice chat session status."""
     vc = _state.voice_chat
     if not vc:
-        return {"session_active": False, "is_paused": False, "is_listening": False, "is_thinking": False, "is_speaking": False, "turn_count": 0}
+        return {"ready": False, "error": None, "session_active": False, "is_paused": False, "is_listening": False, "is_thinking": False, "is_speaking": False, "turn_count": 0, "last_reply_ms": None, "feeling": None}
     return {
+        "ready": vc.ready,
+        "error": vc.error,
         "session_active": vc.session_active,
         "is_paused": vc.is_paused,
         "is_listening": vc.is_listening,
         "is_thinking": vc.is_thinking,
         "is_speaking": vc.is_speaking,
         "turn_count": vc.turn_count,
+        "last_reply_ms": vc.last_reply_ms,
+        "feeling": _state.mood.feeling(),
     }
 
 
@@ -119,7 +123,7 @@ async def voice_chat_start() -> dict:
 
 @router.post("/voice-chat/pause")
 async def voice_chat_pause() -> dict:
-    """Pause the voice chat session (keeps Gemini connection alive)."""
+    """Pause the voice chat session (finishes the current sentence first)."""
     if not _state.voice_chat:
         return {"status": "error", "message": "Voice chat not initialized"}
     _state.voice_chat.pause_session()

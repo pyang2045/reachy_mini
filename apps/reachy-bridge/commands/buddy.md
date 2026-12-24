@@ -25,6 +25,9 @@ Run exactly one curl for the given argument, then report the result in one short
 - **`on`** — unmute:
   `curl -s --max-time 2 -X POST http://127.0.0.1:8100/buddy/mute -H 'Content-Type: application/json' -d '{"muted":false}'`
 
+If the hatch reports `local model unavailable`, the voice models are still loading or not
+installed. Say so, with the reason from `curl -s --max-time 2 http://127.0.0.1:8100/voice-chat/status`.
+
 If curl fails to connect, say the bridge is not running and stop. **Do not try to start it** —
 it needs the robot attached and is started by hand.
 

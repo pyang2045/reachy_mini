@@ -15,17 +15,16 @@ class FakeClock:
         self.now += seconds
 
 
-class FakeClient:
-    """Returns a canned structured response."""
+class FakeModel:
+    """Returns a canned answer."""
 
     def __init__(self, text='{"line": "well then", "mood": "attention"}'):
         self._text = text
         self.calls = 0
-        self.models = self
 
-    def generate_content(self, **kwargs):
+    def __call__(self, system, prompt):
         self.calls += 1
-        return type("R", (), {"text": self._text})()
+        return self._text
 
 
 @pytest.fixture
@@ -35,12 +34,12 @@ def persona_path(tmp_path):
     return path
 
 
-def build(persona_path, clock=None, busy=False, client=None):
+def build(persona_path, clock=None, busy=False, model=None):
     played = []
     service = BuddyService(
         enqueue=lambda category, tts_text: played.append((category, tts_text)),
         robot_busy=lambda: busy,
-        client_factory=lambda: client or FakeClient(),
+        think=model or FakeModel(),
         clock=clock or FakeClock(),
         rand=lambda: 1.0,
         persona_path=persona_path,
@@ -112,7 +111,7 @@ def test_muted_gates(persona_path):
 
 
 def test_bad_model_output_produces_no_speech(persona_path):
-    service, played = build(persona_path, client=FakeClient("{garbage"))
+    service, played = build(persona_path, model=FakeModel("{garbage"))
     for _ in range(3):
         service.handle_event(failure_event())
 
@@ -122,12 +121,12 @@ def test_bad_model_output_produces_no_speech(persona_path):
 def test_slot_is_released_after_failed_generation(persona_path):
     """A failed reaction must not wedge the pending slot forever."""
     clock = FakeClock()
-    service, played = build(persona_path, clock=clock, client=FakeClient("{garbage"))
+    service, played = build(persona_path, clock=clock, model=FakeModel("{garbage"))
     for _ in range(3):
         service.handle_event(failure_event())
 
     clock.advance(10_000)
-    service._client = FakeClient()
+    service._think = FakeModel()
     for _ in range(3):
         service.handle_event(failure_event())
 
@@ -189,7 +188,7 @@ def test_idle_sessions_are_evicted(persona_path):
         ("projects/demo/link.jsonl", False),
     ],
 )
-def test_only_claude_transcripts_reach_gemini(
+def test_only_claude_transcripts_reach_the_model(
     persona_path, tmp_path, monkeypatch, name, is_sent
 ):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
@@ -201,12 +200,12 @@ def test_only_claude_transcripts_reach_gemini(
 
     prompts = []
 
-    class Recorder(FakeClient):
-        def generate_content(self, **kwargs):
-            prompts.append(kwargs["contents"])
-            return super().generate_content(**kwargs)
+    class Recorder(FakeModel):
+        def __call__(self, system, prompt):
+            prompts.append(prompt)
+            return super().__call__(system, prompt)
 
-    service, played = build(persona_path, client=Recorder())
+    service, played = build(persona_path, model=Recorder())
     event = {**failure_event(), "transcript_path": str(tmp_path / name)}
     for _ in range(3):
         service.handle_event(event)

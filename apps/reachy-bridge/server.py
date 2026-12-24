@@ -6,12 +6,12 @@ import os
 import random
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from pathlib import Path
 from queue import Empty, Queue
 from typing import AsyncIterator, Optional
 
-import numpy as np
 import soundfile as sf
 from fastapi import FastAPI
 from reachy_mini import ReachyMini
@@ -19,11 +19,15 @@ from reachy_mini.motion.recorded_move import RecordedMoves
 
 from buddy.routes import BuddyService, init_buddy
 from buddy.routes import router as buddy_router
+from buddy.state import load_persona
 from face_tracker import FaceTracker
+from pet import script
+from pet.mood import IdleLife, Mood
+from pet.motion import MotionMixer
 from routes import EMOTION_CATEGORIES, PlayRequest, init_routes
 from routes import router as bridge_router
-from tts import generate_speech
-from voice_chat import VoiceChat
+from tts import tts_local
+from voice_chat import VoiceChat, VoiceUnavailable
 
 LOG_FILE = Path(__file__).parent / "bridge.log"
 LOG_MAX_BYTES = 1 * 1024 * 1024  # 1 MB
@@ -45,25 +49,16 @@ app = FastAPI(title="Reachy Mini Bridge", version="1.0.0")
 
 EMOTIONS_DATASET = "pollen-robotics/reachy-mini-emotions-library"
 
+# How often, at most, the pet says how it feels without being asked. 0: never.
+SPEAK_EVERY_MINUTES = float(os.environ.get("REACHY_PET_SPEAK_MINUTES", "20"))
 
-def _make_gemini_client():
-    """Build the Gemini client used by buddy mode.
-
-    ``HttpOptions.timeout`` is in MILLISECONDS -- the SDK divides it by
-    1000 before handing it to httpx. Left at the SDK default (``None``),
-    a hung request waits forever: ``_react``'s ``finally`` never runs, the
-    governor's pending slot never releases, and the buddy goes silently
-    dead until the process restarts. 10_000 is the design's hard 10s
-    timeout, and setting it here (not per-call) also covers hatch_persona.
-    """
-    from google import genai
-    from google.genai import types
-
-    api_key = os.environ["GEMINI_API_KEY"]
-    return genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=10_000),  # milliseconds
-    )
+# How a line sounds, and what it does to the pet's mood, for each category.
+VOICE_EMOTIONS = {
+    "idle": "calm",
+    "attention": "curious",
+    "success": "happy",
+    "greeting": "happy",
+}
 
 
 class BridgeState:
@@ -80,23 +75,35 @@ class BridgeState:
         self.emotion_playing = threading.Event()
         self.voice_chat: Optional[VoiceChat] = None
         self.face_tracker: Optional[FaceTracker] = None
+        self.mixer: Optional[MotionMixer] = None
+        self.mood = Mood()
+        self.idle_life: Optional[IdleLife] = None
 
     def start(self) -> None:
         """Connect to the robot and start the worker, tracker, chat, and buddy."""
         logger.info("Connecting to Reachy Mini...")
         self.mini = ReachyMini(media_backend="default")
         logger.info("Loading emotions library...")
-        self.emotions = RecordedMoves(EMOTIONS_DATASET)
-        logger.info(f"Loaded {len(self.emotions.list_moves())} emotions")
+        try:
+            self.emotions = RecordedMoves(EMOTIONS_DATASET)
+            logger.info(f"Loaded {len(self.emotions.list_moves())} emotions")
+        except Exception as e:
+            logger.warning(f"No recorded emotions, using built-in gestures: {e}")
+
+        self.mixer = MotionMixer(self.mini)
+        self.mixer.start()
+        self.mini.enable_wobbling()  # sways the head with whatever it says
 
         self.running = True
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
         self.worker_thread.start()
 
-        self.voice_chat = VoiceChat(self.mini, self.emotion_playing)
+        self.voice_chat = VoiceChat(self.mini, self.mixer, self.mood, load_persona)
+        self.voice_chat.start()
 
         self.face_tracker = FaceTracker(
             self.mini,
+            self.mixer,
             self.emotion_playing,
             on_gaze_lock=self.voice_chat.start_session,
             on_gaze_unlock=self.voice_chat.pause_session,
@@ -106,11 +113,22 @@ class BridgeState:
         init_buddy(
             BuddyService(
                 enqueue=self._buddy_enqueue,
-                robot_busy=self._buddy_robot_busy,
-                client_factory=_make_gemini_client,
+                robot_busy=self._robot_busy,
+                think=self.voice_chat.think,
             )
         )
         logger.info("Buddy mode initialised")
+
+        self.idle_life = IdleLife(
+            self.mood,
+            express=self.mixer.express,
+            set_posture=self.mixer.set_posture,
+            speak=self._share_feeling,
+            busy=self._robot_busy,
+            may_speak=self._may_share_feeling,
+            speak_every=SPEAK_EVERY_MINUTES * 60,
+        )
+        threading.Thread(target=self._idle_loop, daemon=True).start()
 
         # Queue startup sequence
         self.queue.put(PlayRequest(category="greeting", event="startup"))
@@ -120,9 +138,11 @@ class BridgeState:
         """Stop everything started by start() and disconnect."""
         self.running = False
         if self.voice_chat:
-            self.voice_chat.stop_session()
+            self.voice_chat.shutdown()
         if self.face_tracker:
             self.face_tracker.stop()
+        if self.mixer:
+            self.mixer.stop()
         if self.mini:
             self.mini.__exit__(None, None, None)
 
@@ -130,19 +150,55 @@ class BridgeState:
         """Queue a buddy reaction as an ordinary play request."""
         self.queue.put(PlayRequest(category=category, tts_text=tts_text, event="buddy"))
 
-    def _buddy_robot_busy(self) -> bool:
-        """Report whether the robot is mid-emotion or in a live voice-chat session.
+    def _robot_busy(self) -> bool:
+        """Report whether the robot is mid-emotion, or in a spoken exchange.
 
-        A paused session does not count: pause_session() leaves session_active
-        True and sets is_paused True, so checking session_active alone would
-        keep the buddy silent forever after the first gaze-triggered chat.
+        Merely listening does not count: someone sitting in view would
+        otherwise keep the buddy and the idle life silent all day.
         """
-        if self.emotion_playing.is_set():
+        if self.emotion_playing.is_set() or not self.queue.empty():
             return True
-        vc = self.voice_chat
-        if vc is None:
-            return False
-        return bool(vc.session_active and not vc.is_paused)
+        return self.voice_chat is not None and self.voice_chat.busy
+
+    def _may_share_feeling(self) -> bool:
+        persona = load_persona()
+        muted = persona is not None and persona.muted
+        return not muted and self.voice_chat is not None and self.voice_chat.ready
+
+    def _share_feeling(self, feeling: str) -> None:
+        """Say one line about how the pet feels."""
+        if self.voice_chat is None:
+            return
+        persona = load_persona()
+        try:
+            raw = self.voice_chat.think(
+                script.system_prompt(
+                    persona.name if persona else script.DEFAULT_NAME,
+                    persona.personality if persona else script.DEFAULT_PERSONALITY,
+                ),
+                script.feeling_prompt(feeling),
+            )
+            reader = script.ReplyReader()
+            lines = reader.feed(raw) + reader.finish()
+            # A chat may have started while the line was being written.
+            if lines and not self._robot_busy():
+                self.voice_chat.say(lines[0].text, lines[0].emotion)
+                logger.info(f"[idle] feeling {feeling}, said a line")
+        except Exception as e:
+            logger.warning(f"[idle] could not share a feeling: {e}")
+
+    def _idle_loop(self) -> None:
+        """Let the pet live its life whenever nothing else is happening."""
+        while self.running and self.idle_life:
+            try:
+                if self.face_tracker and self.face_tracker.face_detected:
+                    self.mood.note_presence()
+                if self.voice_chat and self.voice_chat.is_speaking:
+                    self.idle_life.note_spoke()
+                self.idle_life.tick()
+            except Exception as e:
+                logger.warning(f"[idle] {e}")
+            time.sleep(1.0)
 
     def _resolve_emotion(self, req: PlayRequest) -> Optional[str]:
         """Resolve a PlayRequest to a specific emotion name."""
@@ -165,50 +221,7 @@ class BridgeState:
                 emotion_name = self._resolve_emotion(req)
                 logger.info(f"Processing request{source}: emotion={emotion_name}, category={req.category}, tts={bool(req.tts_text)}")
 
-                # Move to initial position on startup
-                if req.event == "startup" and self.mini:
-                    logger.info("Moving to initial position...")
-                    self.mini.goto_target(np.eye(4), antennas=[0.0, 0.0], duration=2.0)
-
-                # Generate TTS audio if requested
-                tts_path: Optional[Path] = None
-                if req.tts_text:
-                    logger.info(f"Generating TTS: {req.tts_text!r}")
-                    try:
-                        tts_path = generate_speech(req.tts_text)
-                    except Exception as e:
-                        # Lose the voice, keep the body language.
-                        logger.warning(f"TTS failed, playing emotion only: {e}")
-
-                # Pause face tracking during playback
-                self.emotion_playing.set()
-                try:
-                    # Play voice on robot speaker, then wait for audio duration
-                    voice_path = req.voice_file or (str(tts_path) if tts_path else None)
-                    if voice_path and self.mini:
-                        data, samplerate = sf.read(voice_path)
-                        duration = len(data) / samplerate
-                        logger.info(f"Playing voice: {voice_path} ({duration:.1f}s)")
-                        self.mini.media.play_sound(voice_path)
-                        time.sleep(duration + 0.2)
-
-                    # Play emotion animation
-                    if emotion_name and self.emotions and self.mini:
-                        self.currently_playing = emotion_name
-                        logger.info(f"Playing emotion: {emotion_name}")
-                        move = self.emotions.get(emotion_name)
-                        self.mini.play_move(move, initial_goto_duration=1.0)
-                        self.currently_playing = None
-
-                    # Return to neutral before resuming tracking
-                    if self.mini:
-                        self.mini.goto_target(head=np.eye(4), duration=0.5)
-                finally:
-                    self.emotion_playing.clear()
-
-                # Clean up temp TTS file
-                if tts_path and tts_path.exists():
-                    os.unlink(tts_path)
+                self._perform(req, emotion_name)
 
             except Exception as e:
                 logger.error(f"Error processing queue item: {e}")
@@ -216,6 +229,68 @@ class BridgeState:
                 self.emotion_playing.clear()
             finally:
                 self.queue.task_done()
+
+    def _perform(self, req: PlayRequest, emotion_name: Optional[str]) -> None:
+        """Speak and move at the same time, returning when both are done."""
+        feeling = VOICE_EMOTIONS.get(req.category or "", "calm")
+        speech: Optional[Future[None]] = None
+        spoken_until = 0.0
+
+        # Pause face tracking during playback
+        self.emotion_playing.set()
+        try:
+            if req.voice_file and self.mini:
+                spoken_until = self._play_file(req.voice_file)
+            elif req.tts_text:
+                speech, spoken_until = self._say(req, feeling)
+
+            if self.mixer:
+                if emotion_name and self.emotions:
+                    self.currently_playing = emotion_name
+                    logger.info(f"Playing emotion: {emotion_name}")
+                    move = self.emotions.get(emotion_name)
+                    if move.sound_path and not (req.voice_file or req.tts_text):
+                        self.mini.media.play_sound(str(move.sound_path))
+                    self.mixer.play(move).wait(timeout=move.duration + 2.0)
+                    self.currently_playing = None
+                elif not speech:
+                    self.mixer.express(feeling)
+            self.mood.feel(feeling)
+
+            if speech:
+                speech.result(timeout=30.0)
+            time.sleep(max(0.0, spoken_until - time.monotonic()))
+        finally:
+            self.currently_playing = None
+            self.emotion_playing.clear()
+
+    def _play_file(self, path: str) -> float:
+        """Start a sound file and return when it will end."""
+        info = sf.info(path)
+        self.mini.media.play_sound(path)
+        return time.monotonic() + info.frames / info.samplerate + 0.2
+
+    def _say(
+        self, req: PlayRequest, feeling: str
+    ) -> tuple[Optional[Future[None]], float]:
+        """Start speaking a request's text, in the pet's voice if it is ready."""
+        text = req.tts_text or ""
+        try:
+            if self.voice_chat:
+                return self.voice_chat.say(text, feeling), 0.0
+        except VoiceUnavailable as e:
+            logger.warning(f"The pet's voice is not available: {e}")
+        if req.event == "buddy" or not self.mini:
+            return None, 0.0
+        # Notices such as "I need your approval" must still be heard.
+        try:
+            path = tts_local(text)
+        except Exception as e:
+            logger.warning(f"No speech, moving only: {e}")
+            return None, 0.0
+        until = self._play_file(str(path))
+        threading.Timer(until - time.monotonic() + 1, path.unlink).start()
+        return None, until
 
 
 state = BridgeState()
