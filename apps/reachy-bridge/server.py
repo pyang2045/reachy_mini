@@ -239,4 +239,6 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.environ.get("REACHY_BRIDGE_PORT", "8100"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    # Nothing here is authenticated, so only this machine can connect by default.
+    host = os.environ.get("REACHY_BRIDGE_HOST", "127.0.0.1")
+    uvicorn.run(app, host=host, port=port)

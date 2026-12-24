@@ -378,6 +378,12 @@ contrary to an earlier assumption.
 says the 2.5 models are only open to accounts that used them recently, so a key without that
 history needs a newer Flash model.
 
+### Access
+
+The bridge has no authentication, so it listens on `127.0.0.1` only. `REACHY_BRIDGE_HOST` can
+open it to the network; anyone who can reach it can then move the robot and play any audio file
+on the machine. Buddy only sends Gemini `.jsonl` files under Claude Code's `projects` folder.
+
 ### Still to verify with a live key and robot
 
 1. **`GEMINI_API_KEY` provenance.** It is not in the shell profile and there is no `.env` —

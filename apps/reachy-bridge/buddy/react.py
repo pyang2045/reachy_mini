@@ -4,6 +4,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 from .state import Persona
@@ -57,6 +58,25 @@ SYSTEM_RULES = (
     "markdown, no quotation marks. Never give advice unless it is funny. Stay in "
     "character. Pick the mood that best matches your line."
 )
+
+
+def transcripts_root() -> Path:
+    """Return the folder where Claude Code keeps session transcripts."""
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(config) if config else Path.home() / ".claude") / "projects"
+
+
+def is_transcript(path: str, root: Path) -> bool:
+    """Report whether `path` is a transcript under `root`, following symlinks.
+
+    The path arrives in a request and the file's contents go to Gemini, so
+    anything else on disk must be refused.
+    """
+    try:
+        resolved = Path(path).resolve()
+        return resolved.suffix == ".jsonl" and resolved.is_relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def read_transcript_tail(path: Optional[str], limit: int = 5000) -> str:

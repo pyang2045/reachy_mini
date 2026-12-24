@@ -1,3 +1,4 @@
+import runpy
 import threading
 
 import pytest
@@ -113,3 +114,19 @@ def test_emotion_still_plays_when_speech_generation_fails(monkeypatch):
 
     assert state.mini.moves == ["curious1"]
     assert not state.emotion_playing.is_set()
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"), [(None, "127.0.0.1"), ("0.0.0.0", "0.0.0.0")]
+)
+def test_bridge_only_listens_locally_unless_told_otherwise(monkeypatch, env, expected):
+    if env is None:
+        monkeypatch.delenv("REACHY_BRIDGE_HOST", raising=False)
+    else:
+        monkeypatch.setenv("REACHY_BRIDGE_HOST", env)
+    seen = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.update(kwargs))
+
+    runpy.run_path(server.__file__, run_name="__main__")
+
+    assert seen["host"] == expected

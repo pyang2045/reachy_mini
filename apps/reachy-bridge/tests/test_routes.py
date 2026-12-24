@@ -177,3 +177,39 @@ def test_idle_sessions_are_evicted(persona_path):
     service.handle_event(failure_event("new"))
 
     assert service.status()["sessions_tracked"] == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "is_sent"),
+    [
+        ("projects/demo/s1.jsonl", True),
+        ("projects/demo/notes.txt", False),
+        ("secret.jsonl", False),
+        ("projects/../secret.jsonl", False),
+        ("projects/demo/link.jsonl", False),
+    ],
+)
+def test_only_claude_transcripts_reach_gemini(
+    persona_path, tmp_path, monkeypatch, name, is_sent
+):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    demo = tmp_path / "projects" / "demo"
+    demo.mkdir(parents=True)
+    for path in (demo / "s1.jsonl", demo / "notes.txt", tmp_path / "secret.jsonl"):
+        path.write_text("CONTENTS")
+    (demo / "link.jsonl").symlink_to(tmp_path / "secret.jsonl")
+
+    prompts = []
+
+    class Recorder(FakeClient):
+        def generate_content(self, **kwargs):
+            prompts.append(kwargs["contents"])
+            return super().generate_content(**kwargs)
+
+    service, played = build(persona_path, client=Recorder())
+    event = {**failure_event(), "transcript_path": str(tmp_path / name)}
+    for _ in range(3):
+        service.handle_event(event)
+
+    assert len(played) == 1
+    assert ("CONTENTS" in prompts[0]) is is_sent

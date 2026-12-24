@@ -10,7 +10,13 @@ from typing import Any, Callable, Optional
 from fastapi import APIRouter
 from pydantic import BaseModel
 
-from .react import generate_reaction, hatch_persona, read_transcript_tail
+from .react import (
+    generate_reaction,
+    hatch_persona,
+    is_transcript,
+    read_transcript_tail,
+    transcripts_root,
+)
 from .state import BUDDY_PATH, Persona, load_persona, save_persona, set_muted
 from .tracker import BUDDY_TUNING, BuddyGovernor, SessionTracker, Signal
 
@@ -107,7 +113,12 @@ class BuddyService:
             client = self._get_client()
             if client is None:
                 return "gated"
-            tail = read_transcript_tail(transcript_path)
+            tail = ""
+            if transcript_path:
+                if is_transcript(transcript_path, transcripts_root()):
+                    tail = read_transcript_tail(transcript_path)
+                else:
+                    logger.warning("[buddy] ignoring path outside the transcripts")
             result = generate_reaction(client, persona, signal, tail, project)
             if result is None:
                 return "gated"
