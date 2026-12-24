@@ -69,6 +69,7 @@ spoke, and moves waited for speech to end.
 | `pet/turns.py` | Speech detection and turn taking |
 | `pet/script.py` | The pet's instructions, and splitting replies into lines |
 | `pet/models.py` | The MLX models. All calls stay on one thread |
+| `pet/apple.py` | Apple's on-device language model, if chosen instead of Qwen |
 | `pet/speaker.py` | Streams audio to the robot and tracks what has been heard |
 | `voice_chat.py` | Ties them into a conversation |
 
@@ -86,6 +87,7 @@ python -m pet.check --samples ~/Desktop/pet-voices   # downloads models, times t
 | `REACHY_PET_VOICE` | `Vivian` | `Serena` is softer |
 | `REACHY_PET_CALLS_ME` | `主人/Master` | What it calls you, in Chinese and English; empty for nothing. A name you ask for in a chat wins, and is kept in `~/.reachy-pet.json` |
 | `REACHY_PET_SPEAK_MINUTES` | `20` | Shortest gap between spoken feelings; `0` for never |
+| `REACHY_PET_BRAIN` | `qwen` | `apple` chats with the language model in macOS. See below |
 | `REACHY_PET_LLM` / `_TTS` / `_ASR` | see `pet/models.py` | Use other MLX models |
 
 Claude Code reactions are held back while someone is chatting.
@@ -95,6 +97,21 @@ own speaker, never the computer's. That is kept in `~/.reachy-pet.json` too. It 
 20% unless you ask for silence, which lasts until you ask for more or restart the pet.
 
 `/buddy off` stops all unprompted speech. Chat still works.
+
+## Chatting with Apple's model
+
+`REACHY_PET_BRAIN=apple` replaces the thinking part with the language model that comes with macOS.
+Hearing, voice, weather, search, names, volume and emotions work the same way, and it still runs only
+on the Mac. It needs macOS 26 or later, Apple Intelligence turned on, Xcode, and
+`pip install apple-fm-sdk==0.2.3`. If the model is not ready the pet stops at startup and says why,
+rather than going back to Qwen unasked.
+
+Questions about what the camera sees still go to Qwen, which stays loaded for them: on sample
+pictures (2026-12-24) Apple's model called a full cup empty and saw a person in a photo of a cat.
+`REACHY_PET_SIGHT=0` turns looking off, and then Qwen is not loaded at all.
+
+In that comparison, on an M4 Pro Mac mini, Qwen began its answer in 0.25 s in a running chat and
+Apple's model in 0.75 s. When Apple's model declines a request, the pet says it cannot answer that.
 
 ## When Claude Code needs you
 

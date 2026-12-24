@@ -21,7 +21,7 @@ from buddy.routes import BuddyService, init_buddy
 from buddy.routes import router as buddy_router
 from buddy.state import load_persona
 from face_tracker import FaceTracker
-from pet import devices, script, volume
+from pet import apple, devices, models, script, volume
 from pet.mood import IdleLife, Mood
 from pet.motion import MotionMixer
 from pet.notices import Notices
@@ -87,6 +87,8 @@ class BridgeState:
 
     def start(self) -> None:
         """Connect to the robot and start the worker, tracker, chat, and buddy."""
+        models.check_brain()
+        logger.info("Chat model: %s", models.BRAIN)
         logger.info("Connecting to Reachy Mini...")
         self.mini = ReachyMini(media_backend="default")
         if devices.ENABLED:
@@ -357,7 +359,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Run the bridge for as long as the app is up."""
     try:
         state.start()
-    except devices.DeviceError as e:
+    except (devices.DeviceError, apple.Unavailable) as e:
         for problem in e.problems:
             logger.error("Cannot start: %s", problem)
         state.stop()

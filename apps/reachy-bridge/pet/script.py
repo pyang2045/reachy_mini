@@ -233,6 +233,8 @@ _NAME = re.compile(r"[\[【]\s*name\s*[:：]\s*([^\]】]*)[\]】]", re.I)
 _VOLUME = re.compile(
     r"[\[【]\s*volume\s*[:：]\s*([+\-＋－]|\d{1,3})\s*[%％]?\s*[\]】]", re.I
 )
+# Marks the model made up, such as [time: 18:30].
+_UNKNOWN = re.compile(r"[\[【]\s*[A-Za-z_]+\s*[:：][^\]】]*[\]】]")
 _OPEN = re.compile(r"[\[【][^\]】]{0,100}$")
 _ASIDE = re.compile(r"（[^）]*）|\([^)]*\)|\*[^*]*\*|<[^>]*>")
 _UNSPOKEN = re.compile(r"[*_#`~\U0001F000-\U0001FFFF\u2600-\u27BF\uFE0F]")
@@ -319,7 +321,7 @@ class ReplyReader:
         for tag in _TAG.finditer(piece):
             if tag[1].lower() in EMOTIONS:
                 self._emotion = tag[1].lower()
-        text = clean(_TAG.sub("", _OPEN.sub("", piece)))
+        text = clean(_UNKNOWN.sub("", _TAG.sub("", _OPEN.sub("", piece))))
         if not has_words(text):
             return []
         self._opening = False

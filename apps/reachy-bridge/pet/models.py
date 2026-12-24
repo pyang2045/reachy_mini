@@ -1,4 +1,4 @@
-"""The pet's ears, brain and voice: MLX models running on this Mac.
+"""The pet's ears, brain and voice: models running on this Mac.
 
 Nothing here sends anything off the machine; the only network use is
 downloading the models once. (`lookup` is what goes online, when asked to.) MLX work must stay on one thread, so every method
@@ -13,7 +13,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from . import sight
+from . import apple, sight
 from .emotions import DEFAULT_EMOTION, EMOTIONS
 from .script import language_of
 from .turns import SAMPLE_RATE, Audio
@@ -21,6 +21,8 @@ from .turns import SAMPLE_RATE, Audio
 logger = logging.getLogger(__name__)
 
 ASR_MODEL = os.environ.get("REACHY_PET_ASR", "mlx-community/Qwen3-ASR-0.6B-8bit")
+# Which language model the pet chats with: "qwen", or "apple" for the one in macOS.
+BRAIN = os.environ.get("REACHY_PET_BRAIN", "qwen").strip().lower() or "qwen"
 LLM_MODEL = os.environ.get("REACHY_PET_LLM", "mlx-community/Qwen3.5-4B-MLX-4bit")
 TTS_MODEL = os.environ.get(
     "REACHY_PET_TTS", "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-6bit"
@@ -55,6 +57,14 @@ def fetch(repo: str) -> Path:
     return Path(snapshot_download(repo, token=False))
 
 
+def check_brain() -> None:
+    """Raise apple.Unavailable unless the chosen language model can be used."""
+    if BRAIN not in ("qwen", "apple"):
+        raise apple.Unavailable(f"REACHY_PET_BRAIN is {BRAIN!r}: use qwen or apple.")
+    if BRAIN == "apple":
+        apple.check()
+
+
 class LocalModels:
     """Loads the models and holds the running conversation."""
 
@@ -65,9 +75,13 @@ class LocalModels:
         from mlx_audio.vad import load as load_vad
         from mlx_lm import load as load_llm
 
+        check_brain()
+        self._apple = apple.Brain() if BRAIN == "apple" else None
         self._turn = load_vad(fetch(TURN_MODEL))
         self._asr = load_stt(fetch(ASR_MODEL))
-        self._llm, self._tokenizer = load_llm(str(fetch(LLM_MODEL)))[:2]
+        if self._apple is None or sight.ENABLED:
+            # Apple's model misjudges pictures, so Qwen keeps doing the looking.
+            self._llm, self._tokenizer = load_llm(str(fetch(LLM_MODEL)))[:2]
         self._eyes: Optional[sight.Eyes] = None
         if sight.ENABLED:
             try:
@@ -88,6 +102,11 @@ class LocalModels:
         self.finished(silence)
         self.transcribe(silence)
         self.complete("Reply briefly.", "Hi", max_tokens=4)
+        if self._apple and self._eyes:
+            # Otherwise chatting has already warmed up the half they share.
+            blank = np.zeros((432, 768, 3), dtype=np.uint8)
+            for _ in self._eyes.look("Reply briefly.", "Hi", blank, 4):
+                pass
         for _ in self.speak("你好！", DEFAULT_EMOTION):
             pass
 
@@ -137,6 +156,9 @@ class LocalModels:
         self, system: str, prompt: str, max_tokens: int = MAX_REPLY_TOKENS
     ) -> Iterator[str]:
         """Stream the answer to a single prompt, outside the conversation."""
+        if self._apple:
+            yield from self._apple.stream(system, prompt, max_tokens)
+            return
         tokens = self._tokens(
             [
                 {"role": "system", "content": system},
@@ -160,6 +182,8 @@ class LocalModels:
     def forget(self) -> None:
         """Start the next reply as a new conversation."""
         self._cache = None
+        if self._apple:
+            self._apple.forget()
 
     def reply(self, system: str, text: str) -> Iterator[str]:
         """Stream the next reply in the conversation.
@@ -169,6 +193,10 @@ class LocalModels:
         Closing the iterator early is safe: the cache then holds what had been
         generated so far.
         """
+        if self._apple:
+            yield from self._apple.reply(system, text, MAX_REPLY_TOKENS)
+            return
+
         from mlx_lm.models.cache import make_prompt_cache
 
         user = {"role": "user", "content": text}

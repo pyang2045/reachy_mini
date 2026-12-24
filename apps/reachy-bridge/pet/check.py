@@ -449,6 +449,7 @@ def main() -> None:
 
     began = time.perf_counter()
     models = pet_models.LocalModels()
+    print(f"Chatting with {pet_models.BRAIN}")
     print(f"Models ready in {time.perf_counter() - began:.1f} s")
 
     if args.lookups:
