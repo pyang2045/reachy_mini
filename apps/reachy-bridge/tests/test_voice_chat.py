@@ -7,6 +7,7 @@ from collections import deque
 import numpy as np
 import pytest
 
+from pet import person
 from pet.mood import Mood
 from pet.turns import FRAME, FRAME_SECONDS
 from voice_chat import AUDIO_LINGER, REST_AFTER, VoiceChat, VoiceUnavailable
@@ -464,7 +465,7 @@ def test_a_reminder_is_known_to_the_next_answer(make_chat):
     media.hear(0.5, 0.0)
     wait_for(lambda: chat.turn_count == 1)
 
-    assert "提醒主人：「去看一下喔！」" in models.asked[0]
+    assert "提醒對方：「去看一下喔！」" in models.asked[0]
 
 
 def test_a_line_that_is_cut_off_says_so(make_chat):
@@ -474,3 +475,39 @@ def test_a_line_that_is_cut_off_says_so(make_chat):
     chat.interrupt()
 
     assert line.result(5) is False
+
+
+def test_the_person_can_change_what_they_are_called(make_chat, tmp_path, monkeypatch):
+    monkeypatch.setattr(person, "SETTINGS", tmp_path / "pet.json")
+    monkeypatch.setattr(person, "_names", None)
+    chat, media, models = make_chat(answer="[name: 老闆][happy] 好的，老闆！")
+    models.transcribe = lambda audio: "以後叫我老闆"
+    start_quietly(chat)
+    for turn in (1, 2):
+        media.hear(1.0, 0.9)
+        media.hear(0.5, 0.0)
+        wait_for(lambda: chat.turn_count == turn and not chat.busy)
+
+    assert models.spoken[0] == ("happy", "好的，老闆！")
+    assert person.names()[0] == "老闆"
+    assert "老闆" not in models.asked[0].replace("以後叫我老闆", "")
+    assert "現在的稱呼是「老闆」" in models.asked[1]
+
+
+def test_web_text_cannot_change_what_the_person_is_called(
+    make_chat, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(person, "SETTINGS", tmp_path / "pet.json")
+    monkeypatch.setattr(person, "_names", None)
+    chat, media, models = make_chat(
+        answer="[search: x]", look_up=lambda kind, words: "facts"
+    )
+    models.transcribe = lambda audio: "以後叫我老闆"
+    models.found_answer = "[name: 老闆][happy] 好。"
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert models.asked_aside
+    assert person.names()[0] == "主人"

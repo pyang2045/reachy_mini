@@ -19,7 +19,7 @@ import numpy as np
 import scipy.signal
 import soundfile as sf
 
-from . import lookup, script
+from . import lookup, person, script
 from . import models as pet_models
 from .turns import SAMPLE_RATE, Audio
 
@@ -56,6 +56,40 @@ LOOKUPS = (
     ("你喜歡吃什麼？", None),
     ("我有點難過。", None),
 )
+
+
+# What each request should make the pet call its person, if it changes.
+NAMES = (
+    ("以後叫我老闆。", "老闆"),
+    ("你可以叫我小美嗎？", "小美"),
+    ("From now on, call me Captain.", "Captain"),
+    ("不要再叫我主人了。", ""),
+    ("明天早上七點叫我起床。", None),
+    ("我老闆今天又叫我加班。", None),
+    ("你好，你今天過得怎麼樣？", None),
+)
+
+
+def check_names(models: pet_models.LocalModels) -> None:
+    """Ask for new names, and for things that only sound like it. Saves nothing."""
+    right = 0
+    for said, wanted in NAMES:
+        models.forget()
+        reader = script.ReplyReader()
+        lines = []
+        for piece in models.reply(
+            script.chat_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY),
+            script.with_feeling(said, "calm"),
+        ):
+            lines += reader.feed(piece)
+        lines += reader.finish()
+        chose = reader.rename
+        if chose is not None and not person.asked_for(chose, said):
+            chose = None
+        right += chose == wanted or (bool(wanted) and wanted in (chose or ""))
+        print(f"\n  Asked:  {said}\n  Wanted: {wanted!r}  Chose: {chose!r}")
+        print("  Said:   " + " ".join(line.text for line in lines))
+    print(f"\n  Right about names: {right} of {len(NAMES)}")
 
 
 def check_lookups(models: pet_models.LocalModels) -> None:
@@ -209,6 +243,9 @@ def main() -> None:
     parser.add_argument(
         "--conversation", action="store_true", help="only hold a live conversation"
     )
+    parser.add_argument(
+        "--names", action="store_true", help="only check asking for a new name"
+    )
     args = parser.parse_args()
     if args.conversation:
         logging.basicConfig(level="INFO", format="%(asctime)s %(message)s")
@@ -220,6 +257,9 @@ def main() -> None:
 
     if args.lookups:
         check_lookups(models)
+        return
+    if args.names:
+        check_names(models)
         return
 
     if args.samples:

@@ -14,7 +14,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .script import CALLS_ME
+from . import person
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,7 @@ class Notices:
 
 def _words(notices: list[_Notice], chatting: bool) -> tuple[str, str]:
     """Word it, with and without the project's name."""
-    opening = ("對了" if chatting else "") + CALLS_ME
+    opening = ("對了" if chatting else "") + person.names()[0]
     if opening:
         opening += "，"
     if len(notices) > 1:

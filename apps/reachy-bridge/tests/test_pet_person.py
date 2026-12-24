@@ -1,0 +1,73 @@
+import pytest
+
+from pet import person, script
+
+
+@pytest.fixture(autouse=True)
+def settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(person, "SETTINGS", tmp_path / "pet.json")
+    restart(monkeypatch)
+    return tmp_path / "pet.json"
+
+
+def restart(monkeypatch):
+    monkeypatch.setattr(person, "_names", None)
+
+
+@pytest.mark.parametrize(
+    ("setting", "names"),
+    [
+        ("主人/Master", ("主人", "Master")),
+        ("Boss", ("Boss", "Boss")),
+        ("", ("", "")),
+        ("[happy]老闆\n/", ("happy老闆", "happy老闆")),
+    ],
+)
+def test_the_setting_names_the_person(monkeypatch, setting, names):
+    monkeypatch.setenv("REACHY_PET_CALLS_ME", setting)
+    assert person.names() == names
+
+
+def test_the_pet_is_told_what_to_call_its_person(monkeypatch):
+    assert "Master" in script.chat_prompt("Pip", "dry")
+    monkeypatch.setenv("REACHY_PET_CALLS_ME", "")
+    restart(monkeypatch)
+    assert "Master" not in script.chat_prompt("Pip", "dry")
+
+
+@pytest.mark.parametrize(
+    ("setting", "said", "names"),
+    [
+        ("老闆", "以後叫我老闆。", ("老闆", "老闆")),
+        ("老闆/Boss", "Please call me boss", ("老闆", "Boss")),
+        ("", "不要再叫我主人了", ("", "")),
+        ("", "Stop calling me Master", ("", "")),
+    ],
+)
+def test_a_name_asked_for_is_kept_after_a_restart(monkeypatch, setting, said, names):
+    monkeypatch.setenv("REACHY_PET_CALLS_ME", "大王")
+    assert person.rename(setting, said)
+    assert person.names() == names
+    restart(monkeypatch)
+    assert person.names() == names
+
+
+@pytest.mark.parametrize(
+    ("setting", "said"),
+    [
+        ("老闆", "今天老闆又罵人了"),
+        ("笨蛋", "以後叫我老闆"),
+        ("", "以後叫我老闆"),
+        ("", "你好"),
+    ],
+)
+def test_nothing_else_changes_the_name(settings, setting, said):
+    assert not person.rename(setting, said)
+    assert person.names() == ("主人", "Master")
+    assert not settings.exists()
+
+
+@pytest.mark.parametrize("content", ["", "[]", "{}", "\udcff"])
+def test_a_broken_file_is_ignored(settings, content):
+    settings.write_bytes(content.encode("utf-8", "surrogateescape"))
+    assert person.names() == ("主人", "Master")

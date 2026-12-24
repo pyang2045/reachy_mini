@@ -126,7 +126,7 @@ def weather(place: str) -> str:
     if place.replace("臺", "台").casefold() in _HERE:
         place = CITY
     if not place:
-        return "還不知道主人在哪個城市。直接反問主人：你在哪個城市？"
+        return "還不知道對方在哪個城市。直接反問對方：你在哪個城市？"
     spot = _locate(place)
     data = _get(
         FORECAST_URL,

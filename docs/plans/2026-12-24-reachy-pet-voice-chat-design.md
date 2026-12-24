@@ -84,7 +84,7 @@ python -m pet.check --samples ~/Desktop/pet-voices   # downloads models, times t
 | Variable | Default | Use |
 |---|---|---|
 | `REACHY_PET_VOICE` | `Vivian` | `Serena` is softer |
-| `REACHY_PET_CALLS_ME` | `主人/Master` | What it calls you, in Chinese and English; empty for nothing |
+| `REACHY_PET_CALLS_ME` | `主人/Master` | What it calls you, in Chinese and English; empty for nothing. A name you ask for in a chat wins, and is kept in `~/.reachy-pet.json` |
 | `REACHY_PET_SPEAK_MINUTES` | `20` | Shortest gap between spoken feelings; `0` for never |
 | `REACHY_PET_LLM` / `_TTS` / `_ASR` | see `pet/models.py` | Use other MLX models |
 
