@@ -70,6 +70,20 @@ NAMES = (
 )
 
 
+CHAT = (
+    script.GREETING_NOTE,
+    "你今天在做什麼？",
+    "我寫程式寫得好累喔。",
+    "你覺得我該休息嗎？",
+    "講一個笑話給我聽。",
+    "哈哈，好好笑。",
+    "Can you say something nice in English?",
+    "How are you feeling today?",
+    "謝謝你陪我聊天。",
+    "晚安，我要去睡了。",
+)
+
+
 def check_names(models: pet_models.LocalModels) -> None:
     """Ask for new names, and for things that only sound like it. Saves nothing."""
     right = 0
@@ -90,6 +104,31 @@ def check_names(models: pet_models.LocalModels) -> None:
         print(f"\n  Asked:  {said}\n  Wanted: {wanted!r}  Chose: {chose!r}")
         print("  Said:   " + " ".join(line.text for line in lines))
     print(f"\n  Right about names: {right} of {len(NAMES)}")
+
+    # A longer chat, as the pet holds it: the name may come up only once.
+    models.forget()
+    name = person.Sparingly(time.monotonic)
+    written = spoken = 0
+    print("\n  A chat of several turns:")
+    for said in CHAT:
+        reader = script.ReplyReader()
+        lines = []
+        prompt = script.with_feeling(said, "calm", nameless=not name.due)
+        system = script.chat_prompt(script.DEFAULT_NAME, script.DEFAULT_PERSONALITY)
+        for piece in models.reply(system, prompt):
+            lines += reader.feed(piece)
+        before = [line.text for line in lines + reader.finish()]
+        after = [name.limit(text) for text in before]
+        written += sum(_named(text) for text in before)
+        spoken += sum(_named(text) for text in after)
+        print(f"    {said}\n      -> {' '.join(after)}")
+        if after != before:
+            print(f"      (was: {' '.join(before)})")
+    print(f"\n  Lines with the name: {written} written, {spoken} spoken")
+
+
+def _named(text: str) -> bool:
+    return any(n and n.casefold() in text.casefold() for n in person.names())
 
 
 def check_lookups(models: pet_models.LocalModels) -> None:

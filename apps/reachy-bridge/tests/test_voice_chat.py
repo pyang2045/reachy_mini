@@ -511,3 +511,19 @@ def test_web_text_cannot_change_what_the_person_is_called(
 
     assert models.asked_aside
     assert person.names()[0] == "主人"
+
+
+def test_a_chat_does_not_repeat_the_name(make_chat, monkeypatch):
+    monkeypatch.setattr(person, "_names", ("主人", "Master"))
+    chat, media, models = make_chat(answer="[happy] 主人，你好！[happy] 主人！[calm] 主人累嗎？")
+    start_quietly(chat)
+    for turn in (1, 2):
+        media.hear(1.0, 0.9)
+        media.hear(0.5, 0.0)
+        wait_for(lambda: chat.turn_count == turn and not chat.busy)
+
+    assert [text for _, text in models.spoken] == [
+        "主人，你好！", "你累嗎？", "你好！", "你累嗎？",
+    ]
+    assert "不要稱呼對方" not in models.asked[0]
+    assert "不要稱呼對方" in models.asked[1]

@@ -73,6 +73,7 @@ class VoiceChat:
         self._lookups = ThreadPoolExecutor(2, thread_name_prefix="pet-lookup")
         self._looked_up = ""  # the last answer the conversation has not seen
         self._reminded = ""  # likewise, the last reminder
+        self._name = person.Sparingly(clock)
         self._renamed = False  # the conversation began with another name
 
         self._models: Optional[Any] = None
@@ -263,7 +264,8 @@ class VoiceChat:
             self._mixer.set_posture("neutral")  # wake up to talk
             if reminder and not cancel.is_set():
                 self._reminded = reminder
-            self._speak(script.Line(emotion, script.clean(text)), cancel)
+            words = self._name.limit(script.clean(text))
+            self._speak(script.Line(emotion, words), cancel)
             while self.is_speaking and not cancel.is_set():
                 time.sleep(0.02)
             return not cancel.is_set()
@@ -342,19 +344,26 @@ class VoiceChat:
                 persona.personality if persona else script.DEFAULT_PERSONALITY,
             )
             system = script.chat_prompt(*who, lookup.CITY, lookups=lookup.ENABLED)
+            about_name = not greeting and person.about_the_name(text)
             prompt = script.with_feeling(
-                text, self._mood.feeling(), self._looked_up, self._reminded, self._renamed
+                text,
+                self._mood.feeling(),
+                self._looked_up,
+                self._reminded,
+                self._renamed,
+                nameless=not self._name.due and not about_name,
             )
             self._looked_up = self._reminded = ""
             self._last_chat = now
             self._mood.note_chat()
 
             said, reply = self._say_stream(
-                models.reply(system, prompt), cancel, stopped_at
+                models.reply(system, prompt), cancel, stopped_at, about_name
             )
             # Only here: an answer made from web text cannot rename anyone.
             if reply.rename is not None and person.rename(reply.rename, text):
                 self._renamed = True
+                self._name.used()
             asked = reply.lookup
             if asked and lookup.ENABLED and not cancel.is_set():
                 self._answer_from(
@@ -368,27 +377,41 @@ class VoiceChat:
             self.is_thinking = False
 
     def _say_stream(
-        self, stream: Any, cancel: threading.Event, stopped_at: Optional[float]
+        self,
+        stream: Any,
+        cancel: threading.Event,
+        stopped_at: Optional[float],
+        about_name: bool = False,
     ) -> tuple[str, script.ReplyReader]:
         """Speak a reply as it is written.
+
+        The person's name is left out if it was used lately, unless the reply
+        is about their name.
 
         Returns what was said, and the reader, which knows what else it asked for.
         """
         reader = script.ReplyReader()
         said = ""
+
+        def speak(line: script.Line) -> None:
+            nonlocal said
+            words = line.text if about_name else self._name.limit(line.text)
+            if script.has_words(words):
+                line = script.Line(line.emotion, words)
+                self._speak(line, cancel, None if said else stopped_at)
+                said += words
+
         try:
             for piece in stream:
                 if cancel.is_set() or reader.lookup:
                     break
                 for line in reader.feed(piece):
-                    self._speak(line, cancel, None if said else stopped_at)
-                    said += line.text
+                    speak(line)
         finally:
             stream.close()
         if not cancel.is_set():
             for line in reader.finish():
-                self._speak(line, cancel, None if said else stopped_at)
-                said += line.text
+                speak(line)
         return said, reader
 
     def _answer_from(

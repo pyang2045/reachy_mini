@@ -67,6 +67,46 @@ def test_nothing_else_changes_the_name(settings, setting, said):
     assert not settings.exists()
 
 
+@pytest.mark.parametrize(
+    ("line", "spoken"),
+    [
+        ("主人，你今天好嗎？", "你今天好嗎？"),
+        ("主人你累了嗎？", "你累了嗎？"),
+        ("主人今天辛苦了！", "你今天辛苦了！"),
+        ("好的主人！", "好的！"),
+        ("晚安，主人。", "晚安。"),
+        ("對了主人，Claude Code 在等你！", "對了，Claude Code 在等你！"),
+        ("我好想主人！", "我好想你！"),
+        ("我陪主人聊天。", "我陪你聊天。"),
+        ("好喔！主人，走吧！", "好喔！走吧！"),
+        ("主人！", ""),
+        ("Master, how are you?", "How are you?"),
+        ("You did it, Master!", "You did it!"),
+        ("Hello Master!", "Hello!"),
+        ("Hey, Master, look!", "Hey, look!"),
+        ("I'll master this.", "I'll master this."),
+    ],
+)
+def test_a_line_without_the_name_still_reads_well(line, spoken):
+    assert person.without_name(line) == spoken
+
+
+def test_a_chosen_name_that_means_someone_else_stays(monkeypatch):
+    monkeypatch.setenv("REACHY_PET_CALLS_ME", "老闆")
+    assert person.without_name("老闆，休息一下吧，老闆！") == "休息一下吧！"
+    assert person.without_name("你的老闆今天在嗎？") == "你的老闆今天在嗎？"
+
+
+def test_the_name_is_used_only_now_and_then():
+    now = [0.0]
+    name = person.Sparingly(lambda: now[0])
+    assert name.limit("主人，早安！") == "主人，早安！"
+    assert name.limit("主人，吃飯了嗎？") == "吃飯了嗎？"
+    assert not name.due
+    now[0] += person.NAME_GAP + 1
+    assert name.limit("主人，晚安！") == "主人，晚安！"
+
+
 @pytest.mark.parametrize("content", ["", "[]", "{}", "\udcff"])
 def test_a_broken_file_is_ignored(settings, content):
     settings.write_bytes(content.encode("utf-8", "surrogateescape"))

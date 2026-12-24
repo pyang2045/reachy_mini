@@ -24,7 +24,7 @@ _SYSTEM = """你是「{name}」，一隻住在書桌上的小機器人寵物。�
 - 你是適合所有年齡的友善寵物，保持純真、正向。不知道的事就老實說。"""
 
 _ADDRESS = """
-- 說中文時叫對方「{chinese}」，說英文時叫對方 "{english}"。打招呼、關心或提醒時自然地叫，不要每一句都叫。"""
+- 說中文時叫對方「{chinese}」，說英文時叫對方 "{english}"。只有打招呼時偶爾叫一次，平常說話都不要叫。"""
 
 _RENAME_RULE = """
 - 只有對方要你改變對他的稱呼時（例如「以後叫我老闆」），先寫標記 [name: 老闆]，再用新稱呼回答一句。對方不要你叫任何稱呼，就寫 [name: ]。「叫我起床」不是稱呼，不要寫。"""
@@ -101,12 +101,14 @@ def with_feeling(
     earlier: str = "",
     reminded: str = "",
     renamed: bool = False,
+    nameless: bool = False,
 ) -> str:
     """Attach the pet's feeling, the time, and the language to answer in.
 
     The conversation has not seen `earlier`, what the pet answered from its
     last lookup, nor `reminded`, what it last reminded the person of. `renamed`
-    means it still has an older name for the person.
+    means it still has an older name for the person. `nameless` asks for a
+    reply without the name, which small models otherwise repeat every time.
     """
     now = datetime.now()
     clock = f"{now:%Y-%m-%d} 星期{'一二三四五六日'[now.weekday()]} {now:%H:%M}"
@@ -123,6 +125,8 @@ def with_feeling(
             if chinese
             else "對方不要你用任何稱呼。"
         )
+    if nameless:
+        earlier += "這次直接說話，不要稱呼對方。"
     return (
         f"（{earlier}現在是{clock}。你現在的心情：{FEELINGS[feeling][0]}。"
         f"{_answer_in(text)}）{text}"
