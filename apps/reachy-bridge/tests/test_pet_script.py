@@ -104,3 +104,8 @@ def test_a_new_name_is_taken_out_of_the_reply(size):
     assert reader.rename == "老闆/Boss"
     assert "".join(line.text for line in lines) == "好的，老闆！"
     assert lines[0].emotion == "happy"
+
+
+def test_a_calm_mood_is_not_mentioned():
+    assert "平靜" not in with_feeling("你好", "calm")
+    assert "寂寞" in with_feeling("你好", "lonely")

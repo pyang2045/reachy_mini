@@ -150,6 +150,44 @@ def check_sight(models: pet_models.LocalModels) -> None:
           f"peak {mx.get_peak_memory() / 1e9:.2f} GB")  # fmt: skip
 
 
+# Which emotions fit an answer to each of these.
+MOODS = (
+    ("我今天好難過。", {"sad", "love", "shy"}),
+    ("我跟同事吵架了。", {"sad", "love", "surprised", "confused", "curious"}),
+    ("我升職了！", {"excited", "happy", "proud", "surprised", "love"}),
+    ("你好可愛喔。", {"shy", "happy", "love", "proud", "excited"}),
+    ("我帶了一個禮物給你。", {"excited", "happy", "curious", "surprised", "love"}),
+    ("剛剛停電了，電腦沒存檔。", {"surprised", "sad", "confused", "love"}),
+    ("你是笨蛋！", {"sad", "annoyed", "shy", "confused", "surprised"}),
+    ("I passed my driving test!", {"excited", "happy", "proud", "surprised", "love"}),
+    ("講一個笑話給我聽。", {"happy", "excited", "curious", "proud"}),
+    ("你睡得好嗎？", set(script.EMOTIONS)),
+)
+
+
+def check_moods(models: pet_models.LocalModels) -> None:
+    """Check that the pet's emotions fit what it hears, in one long chat."""
+    right = calm = lines_said = 0
+    models.forget()
+    for said, fitting in MOODS:
+        reader = script.ReplyReader()
+        lines = []
+        for piece in models.reply(
+            script.chat_prompt(
+                script.DEFAULT_NAME, script.DEFAULT_PERSONALITY, sight=models.can_see
+            ),
+            script.with_feeling(said, "calm", nameless=True),
+        ):
+            lines += reader.feed(piece)
+        lines += reader.finish()
+        tags = [line.emotion for line in lines]
+        right += bool(fitting & set(tags))
+        calm += tags.count("calm")
+        lines_said += len(tags)
+        print(f"  {said}\n    -> " + " ".join(f"[{x.emotion}] {x.text}" for x in lines))
+    print(f"\n  Fitting: {right} of {len(MOODS)}. Calm: {calm} of {lines_said} lines")
+
+
 CHAT = (
     script.GREETING_NOTE,
     "你今天在做什麼？",
@@ -400,6 +438,9 @@ def main() -> None:
     parser.add_argument(
         "--sight", action="store_true", help="only check seeing, without the camera"
     )
+    parser.add_argument(
+        "--moods", action="store_true", help="only check that emotions fit"
+    )
     args = parser.parse_args()
     if args.conversation:
         logging.basicConfig(level="INFO", format="%(asctime)s %(message)s")
@@ -414,6 +455,9 @@ def main() -> None:
         return
     if args.sight:
         check_sight(models)
+        return
+    if args.moods:
+        check_moods(models)
         return
     if args.names:
         check_names(models)
