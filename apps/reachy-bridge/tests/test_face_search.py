@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from face_tracker import Aim, FaceSearch, FaceTracker
+from face_tracker import Aim, FaceSearch, FaceTracker, Views
 from pet.emotions import pose
 from pet.motion import to_head, to_pose
 
@@ -90,3 +90,34 @@ def test_the_view_is_the_latest_picture():
 
     tracker._picture, tracker._last_frame = "tracked", time.monotonic()
     assert tracker.view() == "tracked"
+
+
+def test_every_part_of_the_picture_is_searched_when_nobody_is_known():
+    views = Views()
+    covered = np.zeros((720, 1280), bool)
+    for _ in Views.squares(1280, 720):
+        left, top, side = views.next(1280, 720)
+        assert left >= 0 and top >= 0 and left + side <= 1280 and top + side <= 720
+        covered[top : top + side, left : left + side] = True
+    assert covered.all()
+
+
+def test_a_known_face_gets_a_closer_look_until_it_is_gone():
+    views = Views()
+    views.next(1280, 720)
+    assert views.seen(1200, 100, 60)
+    left, top, side = views.next(1280, 720)
+    assert side < 300 and left <= 1200 <= left + side <= 1280 and top <= 100
+    for _ in range(Views.MISSES):
+        views.missed()
+    assert views.next(1280, 720) in Views.squares(1280, 720)
+
+
+def test_only_somebody_closer_takes_over():
+    views = Views()
+    views.next(1280, 720)
+    views.seen(640, 360, 100)
+    while views.next(1280, 720)[2] != 720:
+        views.missed() if views._checking else views.seen(640, 360, 100)
+    assert not views.seen(200, 360, 90)
+    assert views.seen(200, 360, 200)

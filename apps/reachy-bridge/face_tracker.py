@@ -66,6 +66,8 @@ _BODY_SHARE = 0.6
 _NOSE_TIP = 1
 _LEFT_EAR = 234
 _RIGHT_EAR = 454
+_FOREHEAD = 10
+_CHIN = 152
 
 
 class Aim:
@@ -153,6 +155,72 @@ class FaceSearch:
         return pose()
 
 
+class Views:
+    """Which square of the picture to search for a face, one per frame.
+
+    The face model shrinks what it is given to a small square, so in the whole
+    wide picture it only finds faces close to the camera. While a face is
+    followed it gets a square around that face; otherwise the squares take turns.
+    """
+
+    AROUND = 3.0  # side of the square around a face, in face heights
+    SMALLEST = 0.35  # of the picture's height
+    MISSES = 3  # frames without the face before looking elsewhere
+    CHECK_EVERY = 15  # frames between looks for somebody closer
+
+    def __init__(self) -> None:
+        """Start without a face."""
+        self._face: tuple[float, float, float] | None = None
+        self._misses = 0
+        self._frame = 0
+        self._turn = 0
+        self._checking = False
+
+    @staticmethod
+    def squares(w: int, h: int) -> list[tuple[int, int, int]]:
+        """Return squares (left, top, side) covering the picture, large ones first."""
+        tall, small = min(w, h), int(min(w, h) * 0.6)
+        found = []
+        for side, columns, rows in ((tall, 3, 1), (small, 4, 2)):
+            for row in range(rows):
+                for column in range(columns):
+                    left = (w - side) * column // (columns - 1)
+                    top = (h - side) * row // max(rows - 1, 1)
+                    found.append((left, top, side))
+        return found
+
+    def next(self, w: int, h: int) -> tuple[int, int, int]:
+        """Return the square (left, top, side) to search in this frame."""
+        self._frame += 1
+        self._checking = self._face is not None and self._frame % self.CHECK_EVERY == 0
+        squares = self.squares(w, h)
+        if self._face is None or self._checking:
+            # Only the large squares can show somebody closer.
+            self._turn = (self._turn + 1) % (3 if self._checking else len(squares))
+            return squares[self._turn]
+        u, v, size = self._face
+        side = int(min(max(size * self.AROUND, h * self.SMALLEST), w, h))
+        left = int(min(max(u - side / 2, 0), w - side))
+        top = int(min(max(v - side / 2, 0), h - side))
+        return left, top, side
+
+    def seen(self, u: float, v: float, size: float) -> bool:
+        """Take in a face. Return False if it is not the one to follow."""
+        if self._checking and self._face is not None and size < self._face[2] * 1.3:
+            return False
+        self._face = (u, v, size)
+        self._misses = 0
+        return True
+
+    def missed(self) -> None:
+        """Take in that the square held no face."""
+        if self._checking:
+            return
+        self._misses += 1
+        if self._misses >= self.MISSES:
+            self._face = None
+
+
 def _ensure_model() -> str:
     """Download the FaceLandmarker model if not already cached."""
     if not MODEL_PATH.exists():
@@ -160,6 +228,15 @@ def _ensure_model() -> str:
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
         logger.info("Model downloaded")
     return str(MODEL_PATH)
+
+
+def _face_size(landmarks) -> float:
+    """Return a face's size as a share of the square, also when seen from the side."""
+
+    def apart(a: int, b: int) -> float:
+        return math.hypot(landmarks[a].x - landmarks[b].x, landmarks[a].y - landmarks[b].y)
+
+    return max(apart(_LEFT_EAR, _RIGHT_EAR), apart(_FOREHEAD, _CHIN))
 
 
 class FaceTracker:
@@ -198,6 +275,7 @@ class FaceTracker:
 
         # Internal state
         self._aim = Aim()
+        self._views = Views()
         # Gaze debounce state
         self._raw_gaze = False  # raw per-frame gaze result (before debounce)
         self._gaze_last_change = 0.0  # when _raw_gaze last changed
@@ -380,29 +458,29 @@ class FaceTracker:
                 h, w, _ = frame.shape
 
                 # MediaPipe tasks API expects RGB mp.Image
-                rgb_frame = np.ascontiguousarray(frame[:, :, ::-1])
+                left, top, side = self._views.next(w, h)
+                square = frame[top : top + side, left : left + side]
+                rgb_frame = np.ascontiguousarray(square[:, :, ::-1])
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
                 result = landmarker.detect(mp_image)
 
+                # Pick the largest face
+                best_idx, best_size = 0, 0.0
+                for i, landmarks in enumerate(result.face_landmarks):
+                    size = _face_size(landmarks) * side
+                    if size > best_size:
+                        best_idx, best_size = i, size
+
+                following = False
                 if result.face_landmarks:
-                    # Pick largest face by ear-to-ear landmark distance
-                    best_idx = 0
-                    best_size = 0.0
-                    for i, landmarks in enumerate(result.face_landmarks):
-                        left_ear = landmarks[_LEFT_EAR]
-                        right_ear = landmarks[_RIGHT_EAR]
-                        dx = (left_ear.x - right_ear.x) * w
-                        dy = (left_ear.y - right_ear.y) * h
-                        size = math.sqrt(dx * dx + dy * dy)
-                        if size > best_size:
-                            best_size = size
-                            best_idx = i
+                    nose = result.face_landmarks[best_idx][_NOSE_TIP]
+                    u, v = left + nose.x * side, top + nose.y * side
+                    following = self._views.seen(u, v, best_size)
+                else:
+                    self._views.missed()
 
-                    landmarks = result.face_landmarks[best_idx]
-                    nose = landmarks[_NOSE_TIP]
-                    raw_u = nose.x * w
-                    raw_v = nose.y * h
-
+                if following:
+                    raw_u, raw_v, raw_size = u, v, best_size
                     if not self.face_detected:
                         self._aim.reset()
 
@@ -448,8 +526,8 @@ class FaceTracker:
                     pitch, yaw = np.degrees(self._aim.direction or (0.0, 0.0))
                     logger.info(
                         "Face lost, searching (head aimed %.0f up, %.0f left; "
-                        "face was at %.2f, %.2f of the picture)",
-                        -pitch, yaw, raw_u / w, raw_v / h,
+                        "face was at %.2f, %.2f of the picture, %.0f%% of its height)",
+                        -pitch, yaw, raw_u / w, raw_v / h, 100 * raw_size / h,
                     )
                     self._search.begin(now)
 
