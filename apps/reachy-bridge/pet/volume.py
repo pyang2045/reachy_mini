@@ -38,15 +38,23 @@ _QUIETER = re.compile(
 _LOUDEST = re.compile(r"最大[聲声]|音量.{0,3}最大|(max|full|maximum) volume", re.I)
 _LEVEL = re.compile(
     r"(?:音量|[聲声]音|volume)\D{0,14}?(?:百分之)?"
-    r"(\d{1,3}|[零一二兩三四五六七八九十百]{1,4})(?!\s*[點点些下])",
+    r"(\d{1,3}|[零一二兩三四五六七八九十百]{1,4}|(?:twenty|thirty|forty|fifty|sixty"
+    r"|seventy|eighty|ninety)(?:[ -]five)?|(?:a |one )?hundred)(?!\s*[點点些下])",
     re.I,
 )
 _DIGITS = {c: i for i, c in enumerate("零一二三四五六七八九")} | {"兩": 2}
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
 _LONGEST = 40  # longer talk about sound is a story, not a request
 
 
 def _number(text: str) -> int:
-    """Read 50, 五十 or 一百."""
+    """Read 50, 五十, 一百 or "fifty"."""
+    text = text.lower()
+    if "hundred" in text:
+        return 100
+    if text[0].isascii() and not text.isdigit():
+        tens, _, five = text.replace("-", " ").partition(" ")
+        return 10 * (_TENS.index(tens) + 2) + 5 * bool(five)
     if text.isdigit():
         return int(text)
     if "百" in text:

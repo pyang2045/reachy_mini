@@ -7,6 +7,7 @@ Pictures stay in memory: nothing here saves or sends them.
 
 import logging
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,22 @@ ENABLED = os.environ.get("REACHY_PET_SIGHT", "1") != "0"
 WIDEST = 768  # enough to read a book title held up; more takes longer
 
 Picture = NDArray[np.uint8]  # as the camera gives it: rows, columns, BGR
+
+# Plain questions about what is in view, which need no language model to spot.
+_LOOK = re.compile(
+    r"你(現在|现在)?(有|能|可以)?看(得)?(到|見|见)(了)?(什麼|什么|啥|我|誰|谁|幾|几)"
+    r"|我(的)?(手上|手裡|手里|拿)(的|著|了|有)?.{0,6}(什麼|什么|啥|幾|几)"
+    r"|我(今天|現在|现在)?(穿|戴)(的|得|著|了|什麼|什么).{0,8}(什麼|什么|怎麼|怎么|好看|顏色|颜色|嗎|吗|$)"
+    r"|(看(一下|一看|看)?|唸|念|讀|读)(一下)?(這|这)(個|个|上面|本|張|张|裡|里)"
+    r"|what (do|can) you see|can you see (me|this|what)|what('s| is) (this|in my hand)"
+    r"|what am i (holding|wearing|doing)|how do i look|look at (this|me)|read this",
+    re.I,
+)
+
+
+def request(said: str) -> bool:
+    """Whether the person's words plainly ask the pet to look."""
+    return len(said) <= 40 and bool(_LOOK.search(said))
 
 
 class Eyes:

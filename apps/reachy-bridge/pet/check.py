@@ -122,7 +122,7 @@ def check_sight(models: pet_models.LocalModels) -> None:
             script.chat_prompt(*who, sight=True), script.with_feeling(question, "calm")
         ):
             reader.feed(piece)
-        chose = reader.lookup
+        chose = ("look", "asked plainly") if sight.request(question) else reader.lookup
         right += (chose is not None and chose[0] == "look") == wanted
         print(f"  {question}  look: {wanted}  chose: {chose}")
     print(f"\n  Right about looking: {right} of {len(SIGHTS)}\n")

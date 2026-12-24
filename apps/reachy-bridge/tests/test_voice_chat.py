@@ -623,3 +623,17 @@ def test_it_does_not_look_when_it_need_not(make_chat):
     wait_for(lambda: chat.turn_count == 1)
 
     assert models.looked == []
+
+
+def test_a_plain_question_about_the_view_goes_straight_to_the_picture(make_chat):
+    chat, media, models = make_chat(view=lambda: "a picture")
+    models.can_see = True
+    models.transcribe = lambda audio: "你看到什麼？"
+    models.found_answer = "[happy] 看到你！"
+    start_quietly(chat)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert models.asked == []
+    assert [text for _, text in models.spoken] == ["我看看喔。", "看到你！"]

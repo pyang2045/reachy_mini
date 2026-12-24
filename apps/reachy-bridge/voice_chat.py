@@ -17,7 +17,7 @@ from typing import Any, Optional
 import numpy as np
 
 from buddy.state import Persona
-from pet import lookup, person, script, volume
+from pet import lookup, person, script, sight, volume
 from pet.models import VOICE_RATE, LocalModels
 from pet.mood import Mood
 from pet.motion import MotionMixer
@@ -386,6 +386,14 @@ class VoiceChat:
             self._looked_up = self._reminded = ""
             self._last_chat = now
             self._mood.note_chat()
+
+            if models.can_see and sight.request(heard):
+                self._answer_from_view(
+                    picture, text, script.system_prompt(*who), cancel, stopped_at, ""
+                )
+                self.turn_count += 1
+                self._last_chat = self._clock()
+                return
 
             said, reply = self._say_stream(
                 models.reply(system, prompt), cancel, stopped_at, "" if done else heard
