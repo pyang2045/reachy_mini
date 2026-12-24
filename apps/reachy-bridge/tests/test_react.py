@@ -2,7 +2,9 @@ import json
 
 from buddy.react import (
     MOODS,
+    REASON_BLURBS,
     build_prompt,
+    generate_reaction,
     hatch_persona,
     parse_reaction,
     read_transcript_tail,
@@ -153,3 +155,32 @@ def test_hatch_returns_none_on_malformed_json():
     result = hatch_persona(client)
 
     assert result is None
+
+
+def test_generation_leaves_room_for_thinking_tokens():
+    client = FakeClient(json.dumps({"line": "hm", "mood": "idle"}))
+    seen = {}
+    original = client.models.generate_content
+
+    def record(**kwargs):
+        seen.update(kwargs)
+        return original(**kwargs)
+
+    client.models = type("M", (), {"generate_content": staticmethod(record)})()
+
+    assert generate_reaction(client, PERSONA, Signal("pet"), "") == ("hm", "idle")
+    # A cap near the visible answer's size gets spent on thinking instead.
+    assert seen["config"].max_output_tokens >= 1024
+
+
+def test_every_reason_has_a_plain_language_blurb():
+    reasons = {
+        "fail_streak",
+        "repeat_edit",
+        "long_turn",
+        "red_to_green",
+        "end_of_turn",
+        "pet",
+    }
+
+    assert reasons <= set(REASON_BLURBS)

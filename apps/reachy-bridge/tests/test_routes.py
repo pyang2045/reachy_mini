@@ -167,3 +167,13 @@ def test_status_reports_hatched_and_name(persona_path):
     assert status["hatched"] is True
     assert status["name"] == "Pip"
     assert status["muted"] is False
+
+
+def test_idle_sessions_are_evicted(persona_path):
+    clock = FakeClock()
+    service, _ = build(persona_path, clock=clock)
+    service.handle_event(failure_event("old"))
+    clock.advance(7201)
+    service.handle_event(failure_event("new"))
+
+    assert service.status()["sessions_tracked"] == 1

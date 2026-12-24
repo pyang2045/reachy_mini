@@ -130,7 +130,7 @@ as app wiring plus `BridgeState`. Scoped to what buddy touches — `face_tracker
 | `POST /buddy/event` | Hook forwards raw hook JSON; returns immediately |
 | `POST /buddy/hatch` | Generate persona if absent; idempotent |
 | `POST /buddy/pet` | Force a reaction, bypassing cooldown |
-| `GET /buddy/status` | `{hatched, name, muted, last_reaction_at, cooldown_remaining}` |
+| `GET /buddy/status` | `{hatched, name, muted, active, cooldown_remaining, sessions_tracked}` |
 | `POST /buddy/mute` | `{muted: bool}` |
 
 ## Persona
@@ -251,7 +251,7 @@ types.GenerateContentConfig(
     system_instruction=persona_prompt,
     response_mime_type="application/json",
     response_schema=REACTION_SCHEMA,   # line (maxLength 120) + mood enum
-    max_output_tokens=200,
+    max_output_tokens=2048,            # thinking tokens count against this
     temperature=1.0,
 )
 ```
@@ -302,7 +302,7 @@ driver; it must never block, slow, or break the coding loop.
 |---|---|
 | Bridge down | Hook's `curl --max-time 1` is backgrounded; hook exits 0 regardless |
 | `GET /buddy/status` fails/times out | Treat as **buddy off** — fall through to the reflexive path |
-| Gemini call timeout/error | Log, release pending slot, no reaction |
+| Gemini call timeout/error | Log, release pending slot, no reaction. The cooldown still applies, as backoff |
 | Malformed or over-long JSON | Discard; never speak a partial line |
 | TTS fails | Play the emotion move silently — body language survives |
 | Persona missing/corrupt | Log; re-hatch on next `/buddy` |
@@ -327,9 +327,14 @@ queue — endpoints only, no subprocess, no robot.
 **Hardware smoke** (manual checklist): hatch, pet, force a fail-streak, confirm `/buddy off`
 falls back to reflexive behavior.
 
-All tests are pure unit tests and run under the repo's default selection
-(`pytest -m 'not audio and not video and not audio_gstreamer and not video_gstreamer and not wireless and not wireless_gstreamer'`).
-No new pytest markers.
+The bridge tests are outside the repo's default `testpaths` and CI path filters. Run them with:
+
+```bash
+python -m pytest apps/reachy-bridge/tests -v
+```
+
+They need no robot. The hook tests run the real script against a stub bridge and are skipped
+when `bash`, `curl` or `jq` is missing.
 
 ## Hook wiring (`~/.claude/settings.json`)
 
@@ -366,7 +371,14 @@ is accepted and denies all tools; `--output-format json` exposes a **top-level p
 `structured_output` object** (single-layer parsing, not two); and `--json-schema` does exist,
 contrary to an earlier assumption.
 
-### Still to verify at implementation start
+### Model choice
+
+`REACHY_BUDDY_MODEL` overrides the default `gemini-2.5-flash`. Google's
+[deprecations page](https://ai.google.dev/gemini-api/docs/deprecations) (page dated 2026-10-22)
+says the 2.5 models are only open to accounts that used them recently, so a key without that
+history needs a newer Flash model.
+
+### Still to verify with a live key and robot
 
 1. **`GEMINI_API_KEY` provenance.** It is not in the shell profile and there is no `.env` —
    the bridge is launched with it supplied some other way. Buddy needs the same key, so

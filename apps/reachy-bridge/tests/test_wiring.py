@@ -1,7 +1,11 @@
+import threading
+
 import pytest
 from fastapi.testclient import TestClient
 
 import server
+from buddy.react import MOODS
+from routes import EMOTION_CATEGORIES, PlayRequest
 
 
 def test_import_server_succeeds():
@@ -11,13 +15,13 @@ def test_import_server_succeeds():
 
 
 def test_buddy_routes_are_registered():
-    paths = {r.path for r in server.app.routes}
+    paths = server.app.openapi()["paths"]
     for path in ("/buddy/event", "/buddy/pet", "/buddy/hatch", "/buddy/mute", "/buddy/status"):
         assert path in paths
 
 
 def test_pre_existing_bridge_routes_are_registered():
-    paths = {r.path for r in server.app.routes}
+    paths = server.app.openapi()["paths"]
     for path in (
         "/play",
         "/status",
@@ -70,3 +74,42 @@ def test_buddy_status_reports_dormant_shape_when_service_not_started(client):
     response = client.get("/buddy/status")
     assert response.status_code == 200
     assert response.json() == {"hatched": False, "active": False, "muted": False}
+
+
+def test_buddy_moods_match_the_bridge_emotion_categories():
+    # A mood the worker cannot resolve would speak with no body language.
+    assert set(MOODS) == set(EMOTION_CATEGORIES)
+
+
+def test_emotion_still_plays_when_speech_generation_fails(monkeypatch):
+    class FakeMini:
+        def __init__(self):
+            self.moves = []
+
+        def play_move(self, move, **kwargs):
+            self.moves.append(move)
+
+        def goto_target(self, *args, **kwargs):
+            pass
+
+    class FakeEmotions:
+        def get(self, name):
+            return name
+
+    def broken_speech(text):
+        raise RuntimeError("no TTS engine")
+
+    monkeypatch.setattr(server, "generate_speech", broken_speech)
+    state = server.BridgeState()
+    state.mini, state.emotions, state.running = FakeMini(), FakeEmotions(), True
+    worker = threading.Thread(target=state._worker, daemon=True)
+    worker.start()
+    try:
+        state.queue.put(PlayRequest(emotion="curious1", tts_text="hello"))
+        state.queue.join()
+    finally:
+        state.running = False
+        worker.join(timeout=5)
+
+    assert state.mini.moves == ["curious1"]
+    assert not state.emotion_playing.is_set()
