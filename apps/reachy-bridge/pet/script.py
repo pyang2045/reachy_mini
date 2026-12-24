@@ -76,16 +76,22 @@ def _answer_in(text: str) -> str:
     return "用台灣口語的繁體中文回答。"
 
 
-def with_feeling(text: str, feeling: str, earlier: str = "") -> str:
+def with_feeling(
+    text: str, feeling: str, earlier: str = "", reminded: str = ""
+) -> str:
     """Attach the pet's feeling, the time, and the language to answer in.
 
-    `earlier` is what the pet answered from its last lookup, which the
-    conversation has not seen.
+    The conversation has not seen `earlier`, what the pet answered from its
+    last lookup, nor `reminded`, what it last reminded the person of.
     """
     now = datetime.now()
     clock = f"{now:%Y-%m-%d} 星期{'一二三四五六日'[now.weekday()]} {now:%H:%M}"
     if earlier:
         earlier = f"你剛剛查完資料，回答了：「{earlier}」"
+    if reminded:
+        earlier += (
+            f"你剛剛提醒主人：「{reminded}」細節要主人自己到電腦上看，你不知道。"
+        )
     return (
         f"（{earlier}現在是{clock}。你現在的心情：{FEELINGS[feeling][0]}。"
         f"{_answer_in(text)}）{text}"

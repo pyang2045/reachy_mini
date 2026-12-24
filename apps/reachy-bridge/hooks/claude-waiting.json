@@ -1,0 +1,51 @@
+{
+  "hooks": {
+    "Notification": [
+      {
+        "matcher": "permission_prompt|idle_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -m 2 --noproxy '*' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8100/buddy/event >/dev/null 2>&1 || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion|ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -m 2 --noproxy '*' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8100/buddy/event >/dev/null 2>&1 || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "AskUserQuestion|ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -m 2 --noproxy '*' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8100/buddy/event >/dev/null 2>&1 || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -s -m 2 --noproxy '*' -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8100/buddy/event >/dev/null 2>&1 || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

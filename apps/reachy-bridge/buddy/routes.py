@@ -41,8 +41,14 @@ class BuddyService:
         clock: Callable[[], float] = time.monotonic,
         rand: Callable[[], float] = random.random,
         persona_path: Path = BUDDY_PATH,
+        notice: Callable[[dict[str, Any]], Optional[str]] = lambda event: None,
     ) -> None:
-        """Wire the service to its injected dependencies."""
+        """Wire the service to its injected dependencies.
+
+        `notice` sees every event first, and answers those that mean Claude
+        Code is waiting for the person. They need no persona.
+        """
+        self._notice = notice
         self._enqueue = enqueue
         self._robot_busy = robot_busy
         self._think = think
@@ -68,6 +74,8 @@ class BuddyService:
 
     def handle_event(self, event: dict[str, Any]) -> str:
         """Fold an event in and react if both gates open."""
+        if (noticed := self._notice(event)) is not None:
+            return noticed
         persona = load_persona(self._persona_path)
         if persona is None:
             return "dormant"

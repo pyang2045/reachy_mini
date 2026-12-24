@@ -24,6 +24,7 @@ from face_tracker import FaceTracker
 from pet import devices, script
 from pet.mood import IdleLife, Mood
 from pet.motion import MotionMixer
+from pet.notices import Notices
 from routes import EMOTION_CATEGORIES, PlayRequest, init_routes
 from routes import router as bridge_router
 from tts import tts_local
@@ -78,6 +79,11 @@ class BridgeState:
         self.mixer: Optional[MotionMixer] = None
         self.mood = Mood()
         self.idle_life: Optional[IdleLife] = None
+        self.notices = Notices(
+            tell=self._tell_waiting,
+            busy=self._robot_busy,
+            chatting=lambda: self.in_conversation,
+        )
 
     def start(self) -> None:
         """Connect to the robot and start the worker, tracker, chat, and buddy."""
@@ -121,6 +127,7 @@ class BridgeState:
                 enqueue=self._buddy_enqueue,
                 robot_busy=lambda: self._robot_busy() or self.in_conversation,
                 think=self.voice_chat.think,
+                notice=self.notices.observe,
             )
         )
         logger.info("Buddy mode initialised")
@@ -205,6 +212,26 @@ class BridgeState:
         except Exception as e:
             logger.warning(f"[idle] could not share a feeling: {e}")
 
+    def _tell_waiting(self, words: str, plain: str) -> Optional[Future[bool]]:
+        """Tell the person that Claude Code is waiting for them."""
+        persona = load_persona()
+        away = self.mood.quiet_hours and self.mood.seconds_alone() > 60
+        silent = (persona is not None and persona.muted) or away
+        voice = self.voice_chat
+        if silent or voice is None or not voice.ready:
+            # The move brings its own little sound, except when asked for quiet.
+            if silent and self.mixer:
+                self.mixer.express("surprised")
+            else:
+                self.queue.put(PlayRequest(category="attention", event="claude"))
+            return None
+        if self.in_conversation:
+            return voice.say(words, "curious", reminder=plain)
+        self.queue.put(
+            PlayRequest(category="attention", tts_text=words, event="claude")
+        )
+        return None
+
     def _idle_loop(self) -> None:
         """Let the pet live its life whenever nothing else is happening."""
         while self.running and self.idle_life:
@@ -217,6 +244,7 @@ class BridgeState:
                     )
                 if self.voice_chat and self.voice_chat.is_speaking:
                     self.idle_life.note_spoke()
+                self.notices.tick()
                 self.idle_life.tick()
             except Exception as e:
                 logger.warning(f"[idle] {e}")
@@ -255,7 +283,7 @@ class BridgeState:
     def _perform(self, req: PlayRequest, emotion_name: Optional[str]) -> None:
         """Speak and move at the same time, returning when both are done."""
         feeling = VOICE_EMOTIONS.get(req.category or "", "calm")
-        speech: Optional[Future[None]] = None
+        speech: Optional[Future[bool]] = None
         spoken_until = 0.0
 
         # Pause face tracking during playback
@@ -294,7 +322,7 @@ class BridgeState:
 
     def _say(
         self, req: PlayRequest, feeling: str
-    ) -> tuple[Optional[Future[None]], float]:
+    ) -> tuple[Optional[Future[bool]], float]:
         """Start speaking a request's text, in the pet's voice if it is ready."""
         text = req.tts_text or ""
         try:

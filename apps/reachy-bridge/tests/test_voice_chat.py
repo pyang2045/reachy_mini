@@ -454,3 +454,23 @@ def test_a_microphone_that_never_pauses_is_still_heard(make_chat):
     media.hear(0.5, 1.0)
     media.hear(0.5, 0.0)
     wait_for(lambda: chat.turn_count == 2)
+
+
+def test_a_reminder_is_known_to_the_next_answer(make_chat):
+    chat, media, models = make_chat()
+    start_quietly(chat)
+    assert chat.say("去看一下喔！", "curious", reminder="去看一下喔！").result(5)
+    media.hear(1.0, 0.9)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
+
+    assert "提醒主人：「去看一下喔！」" in models.asked[0]
+
+
+def test_a_line_that_is_cut_off_says_so(make_chat):
+    chat, _, _ = make_chat(line_seconds=5.0)
+    line = chat.say("很長的一句話")
+    wait_for(lambda: chat.is_speaking)
+    chat.interrupt()
+
+    assert line.result(5) is False

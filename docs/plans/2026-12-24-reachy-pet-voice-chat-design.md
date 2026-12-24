@@ -87,10 +87,21 @@ python -m pet.check --samples ~/Desktop/pet-voices   # downloads models, times t
 | `REACHY_PET_SPEAK_MINUTES` | `20` | Shortest gap between spoken feelings; `0` for never |
 | `REACHY_PET_LLM` / `_TTS` / `_ASR` | see `pet/models.py` | Use other MLX models |
 
-Claude Code reactions are held back while someone is chatting, except requests for attention
-from the older emotion hook.
+Claude Code reactions are held back while someone is chatting.
 
 `/buddy off` stops all unprompted speech. Chat still works.
+
+## When Claude Code needs you
+
+The pet perks up and says so when Claude Code waits for a permission, an answer, a plan review or
+the next instruction (`pet/notices.py`). During a chat it waits for a pause of 1.5 s, and says it
+once more if it was talked over. If you deal with it first, it says nothing. While muted, or at
+night with nobody around, it only moves. The words are fixed: what Claude Code wrote is never read
+aloud, only the kind of request and the project's folder name.
+
+The older `reachy-emotion-hook.sh` already works, with less precise words and without questions and
+plans. For those, merge `apps/reachy-bridge/hooks/claude-waiting.json` into the `hooks` part of
+`~/.claude/settings.json`, next to what is there. It does nothing while the pet is off.
 
 ## Weather and web search
 

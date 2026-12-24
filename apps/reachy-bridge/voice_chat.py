@@ -72,6 +72,7 @@ class VoiceChat:
         self._facing = facing
         self._lookups = ThreadPoolExecutor(2, thread_name_prefix="pet-lookup")
         self._looked_up = ""  # the last answer the conversation has not seen
+        self._reminded = ""  # likewise, the last reminder
 
         self._models: Optional[Any] = None
         self._speaker: Optional[Speaker] = None
@@ -245,17 +246,26 @@ class VoiceChat:
         with self._jobs_lock:
             self._jobs -= 1
 
-    def say(self, text: str, emotion: str = "calm") -> "Future[None]":
-        """Speak a line; the future ends when it has been heard."""
+    def say(
+        self, text: str, emotion: str = "calm", reminder: str = ""
+    ) -> "Future[bool]":
+        """Speak a line; the future ends when it has been heard.
+
+        It gives False if the line was cut off. `reminder` is what the
+        conversation should know was said, in case the person asks about it.
+        """
         if self._models is None:
             raise VoiceUnavailable(self.error or "still loading")
         cancel = self._cancel
 
-        def job() -> None:
+        def job() -> bool:
             self._mixer.set_posture("neutral")  # wake up to talk
+            if reminder and not cancel.is_set():
+                self._reminded = reminder
             self._speak(script.Line(emotion, script.clean(text)), cancel)
             while self.is_speaking and not cancel.is_set():
                 time.sleep(0.02)
+            return not cancel.is_set()
 
         return self._submit(job)
 
@@ -334,8 +344,10 @@ class VoiceChat:
                 if lookup.ENABLED
                 else script.system_prompt(*who)
             )
-            prompt = script.with_feeling(text, self._mood.feeling(), self._looked_up)
-            self._looked_up = ""
+            prompt = script.with_feeling(
+                text, self._mood.feeling(), self._looked_up, self._reminded
+            )
+            self._looked_up = self._reminded = ""
             self._last_chat = now
             self._mood.note_chat()
 

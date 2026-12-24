@@ -39,6 +39,10 @@ async def play(req: PlayRequest) -> dict:
     if not req.emotion and not req.category and not req.voice_file and not req.tts_text:
         return {"status": "error", "message": "Provide at least one of: emotion, category, voice_file, tts_text"}
 
+    # The older emotion hook reports here that Claude Code is waiting.
+    if (noticed := _state.notices.observe_older_hook(req.event)) is not None:
+        return {"status": noticed}
+
     # Hooks send these whenever Claude Code finishes something, which would cut
     # into a chat. Requests for attention, or for one certain move, still play.
     if req.category not in (None, "attention") and not req.emotion:
