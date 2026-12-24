@@ -37,8 +37,8 @@ describes the hooks, the reaction gates and the `/buddy` commands.
    processed.
 5. The first clause goes to the voice as soon as it is complete, and plays as it is made.
 
-On an M4 Pro Mac mini, `pet.check` measured 0.44 to 0.91 s from the pause to the first
-sound (2026-12-24, before later prompt changes). Your own voice on the robot may differ.
+On an M4 Pro Mac mini, `pet.check` measured 0.50 to 1.02 s from the pause to the first
+sound (2026-12-24, commit 055de09, two runs). Your own voice on the robot may differ.
 
 `GET /voice-chat/status` reports `last_reply_ms`, from the end of your sentence to the
 first sound. While it thinks, the robot tilts its head, which hides some of the wait.
