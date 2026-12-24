@@ -529,9 +529,17 @@ class VoiceChat:
         self.is_hearing = False
 
     def _discard_old_audio(self) -> None:
+        """Skip the sound that queued up while nobody was listening.
+
+        A live microphone never runs out, so this ends at the first read that
+        had to wait: from there on the sound is new.
+        """
         self._open_audio()
-        while self._mini.media.get_audio_sample() is not None:
-            pass
+        give_up = time.monotonic() + 0.5
+        while (began := time.monotonic()) < give_up:
+            sample = self._mini.media.get_audio_sample()
+            if sample is None or time.monotonic() - began > 0.003:
+                break
 
     def _check_microphone(self, sample: Optional[Any]) -> None:
         """Log when the microphone starts working, or gives only silence.

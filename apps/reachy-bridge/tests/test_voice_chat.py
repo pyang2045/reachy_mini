@@ -427,3 +427,25 @@ def test_a_microphone_without_sound_is_reported(caplog):
     said = [r.message for r in caplog.records]
     assert len(said) == 2
     assert "only silence" in said[0] and "working" in said[1]
+
+
+def test_a_microphone_that_never_pauses_is_still_heard(make_chat):
+    # Like the real one: once the backlog is gone, every read waits for the next
+    # chunk and gets it. Throwing away old sound must not wait for an end.
+    chat, media, models = make_chat()
+    queued = media.get_audio_sample
+    media.hear(3.0, 0.0)
+
+    def live():
+        sample = queued()
+        if sample is None:
+            time.sleep(0.01)
+            sample = np.full((160, 2), 1e-4, dtype=np.float32)
+        return sample
+
+    media.get_audio_sample = live
+    start_quietly(chat)
+    wait_for(lambda: chat._mic)
+    media.hear(0.5, 1.0)
+    media.hear(0.5, 0.0)
+    wait_for(lambda: chat.turn_count == 1)
