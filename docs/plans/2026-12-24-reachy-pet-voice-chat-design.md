@@ -48,8 +48,9 @@ If you carry on talking before the answer starts, both parts are heard as one se
 ## Motion
 
 `MotionMixer` is the only code that drives the motors. It adds gaze, posture, breathing and
-gestures at 50 Hz, limits range and speed, and blends recorded moves in and out. The daemon
-adds a sway that follows the voice. Before this, face tracking stopped whenever the robot
+gestures at 50 Hz, limits range and speed, and blends recorded moves in and out. It also adds
+the sway that follows the voice, and then draws the sum back within the robot's reach. (On the
+first real run the daemon added the sway, and rejected positions the head could not take.) Before this, face tracking stopped whenever the robot
 spoke, and moves waited for speech to end.
 
 ## Code
@@ -79,6 +80,9 @@ python -m pet.check --samples ~/Desktop/pet-voices   # downloads models, times t
 | `REACHY_PET_VOICE` | `Vivian` | `Serena` is softer |
 | `REACHY_PET_SPEAK_MINUTES` | `20` | Shortest gap between spoken feelings; `0` for never |
 | `REACHY_PET_LLM` / `_TTS` / `_ASR` | see `pet/models.py` | Use other MLX models |
+
+Claude Code reactions are held back while someone is chatting, except requests for attention
+from the older emotion hook.
 
 `/buddy off` stops all unprompted speech. Chat still works.
 

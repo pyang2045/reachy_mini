@@ -92,7 +92,9 @@ class BridgeState:
 
         self.mixer = MotionMixer(self.mini)
         self.mixer.start()
-        self.mini.enable_wobbling()  # sways the head with whatever it says
+        # Sways the head with whatever it says. Added by the mixer rather than
+        # the daemon, which cannot tell when the sum is out of reach.
+        self.mini.media.enable_wobbling(self.mixer.set_sway)
 
         self.running = True
         self.worker_thread = threading.Thread(target=self._worker, daemon=True)
@@ -113,7 +115,7 @@ class BridgeState:
         init_buddy(
             BuddyService(
                 enqueue=self._buddy_enqueue,
-                robot_busy=self._robot_busy,
+                robot_busy=lambda: self._robot_busy() or self.in_conversation,
                 think=self.voice_chat.think,
             )
         )
@@ -159,6 +161,11 @@ class BridgeState:
         if self.emotion_playing.is_set() or not self.queue.empty():
             return True
         return self.voice_chat is not None and self.voice_chat.busy
+
+    @property
+    def in_conversation(self) -> bool:
+        """Whether someone is chatting with the pet."""
+        return self.voice_chat is not None and self.voice_chat.in_conversation
 
     def _may_share_feeling(self) -> bool:
         persona = load_persona()

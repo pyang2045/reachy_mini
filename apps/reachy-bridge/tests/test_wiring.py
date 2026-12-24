@@ -197,3 +197,18 @@ def test_bridge_only_listens_locally_unless_told_otherwise(monkeypatch, env, exp
     runpy.run_path(server.__file__, run_name="__main__")
 
     assert seen["host"] == expected
+
+
+def test_hook_reactions_do_not_cut_into_a_chat(client, monkeypatch):
+    chat = SimpleNamespace(in_conversation=True)
+    state = server.BridgeState()
+    state.voice_chat = chat
+    monkeypatch.setattr("routes._state", state)
+
+    def play(**request):
+        return client.post("/play", json=request).json()["status"]
+
+    assert play(category="success") == "skipped"
+    assert play(category="attention", tts_text="I need you") == "queued"
+    chat.in_conversation = False
+    assert play(category="success") == "queued"

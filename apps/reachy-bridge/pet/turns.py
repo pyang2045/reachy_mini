@@ -105,6 +105,7 @@ class TurnTaker:
         self._tuning = tuning
         self._pending = np.zeros(0, dtype=np.float32)
         self.last_silence = 0.0  # the pause that ended the latest utterance
+        self.ended_by = ""  # "model", "silence" or "length"
         self.reset()
 
     def reset(self) -> None:
@@ -155,14 +156,17 @@ class TurnTaker:
 
         too_long = len(self._frames) * FRAME_SECONDS >= t.longest
         over = self._silence >= t.give_up or too_long
+        ended_by = "length" if too_long else "silence"
         if not over and not self._checked and self._silence >= t.check:
             self._checked = True
             over = self._finished(np.concatenate(self._frames))
+            ended_by = "model"
         if not over:
             return None
         utterance = np.concatenate(self._frames)
         pending = self._pending
         self.last_silence = self._silence
+        self.ended_by = ended_by
         self.reset()
         self._pending = pending
         return utterance

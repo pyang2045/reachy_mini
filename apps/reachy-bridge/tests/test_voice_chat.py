@@ -286,3 +286,15 @@ def test_a_missing_model_leaves_a_silent_pet():
     with pytest.raises(VoiceUnavailable):
         chat.say("hi")
     chat.shutdown()
+
+
+def test_a_chat_counts_as_going_on_through_short_silences():
+    now = [100.0]
+    chat = VoiceChat(None, FakeMixer(), Mood(), lambda: None, clock=lambda: now[0])
+    chat._last_chat = 90.0
+    assert not chat.in_conversation  # nobody is being listened to
+
+    chat._listening.set()
+    assert chat.in_conversation
+    now[0] = 200.0
+    assert not chat.in_conversation

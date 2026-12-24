@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 
 GREET_AFTER = 5 * 60.0  # greet again only after this long without a chat
 FORGET_AFTER = 15 * 60.0  # start a new conversation after this long
+CHAT_LULL = 60.0  # a chat this quiet no longer holds back other reactions
 AUDIO_LINGER = 5.0  # keep the audio device open this long after the last use
 TURN_CHECK_TIMEOUT = 0.3
 MAX_UTTERANCE = 30 * SAMPLE_RATE
@@ -162,6 +163,14 @@ class VoiceChat:
     def busy(self) -> bool:
         """Whether the pet is hearing, thinking or speaking right now."""
         return self.is_hearing or self._jobs > 0 or self.is_speaking
+
+    @property
+    def in_conversation(self) -> bool:
+        """Whether someone is chatting with the pet, short silences included."""
+        if not self._listening.is_set():
+            return False
+        last = self._last_chat
+        return self.busy or (last is not None and self._clock() - last < CHAT_LULL)
 
     @property
     def ready(self) -> bool:
@@ -412,5 +421,11 @@ class VoiceChat:
                 utterance = utterance[-MAX_UTTERANCE:]
             self._unanswered = heard = utterance
             stopped_at = self._clock() - turns.last_silence
+            # Timing only: what people say is never logged.
+            logger.info(
+                "Voice chat: sentence ended after %.2f s of silence (%s)",
+                turns.last_silence,
+                turns.ended_by,
+            )
             self._begin_reply(lambda: str(models.transcribe(heard)), stopped_at)
             self.is_hearing = False

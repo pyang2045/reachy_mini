@@ -2,16 +2,18 @@
 
 Gaze, posture, breathing, emotion gestures and recorded moves used to take
 turns, so the robot could not move while it talked. Here they are summed into
-one target at a fixed rate. Speech sway is added later, by the daemon.
+one target at a fixed rate, along with the sway that follows its voice.
 """
 
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Optional
 
 import numpy as np
+from reachy_mini.kinematics.analytical_kinematics import AnalyticalKinematics
+from reachy_mini.utils.interpolation import compose_world_offset
 from scipy.spatial.transform import Rotation
 
 from .emotions import EMOTIONS, POSE_SIZE, POSTURES, Pose, pose
@@ -32,6 +34,9 @@ _MOVE_SPEED = _SPEED * 2.5
 _POSTURE_SECONDS = 0.25
 _GAZE_SECONDS = 0.15
 _MOVE_FADE = 0.4
+_SWAY_SECONDS = 0.03
+# Share of the way to the edge of the robot's reach that a pose may go.
+_REACH = 0.95
 
 
 def to_pose(
@@ -59,6 +64,42 @@ def to_head(p: Pose) -> np.ndarray:
     return head
 
 
+class Reach:
+    """Keeps head poses within what the robot's legs can do.
+
+    The limits above are per axis, but the reach is not: a head that is up
+    high can barely tilt. The daemon rejects a pose beyond it.
+    """
+
+    def __init__(self) -> None:
+        """Load the robot's geometry."""
+        self._kinematics = AnalyticalKinematics()
+
+    def allows(self, p: Pose) -> bool:
+        """Whether the robot can take this pose."""
+        joints = self._kinematics.ik(to_head(p), body_yaw=float(p[8]))
+        return not np.isnan(joints).any()
+
+    def limit(self, p: Pose) -> Pose:
+        """Return the pose, drawn towards neutral if it is out of reach."""
+        if self.allows(self._scaled(p, 1 / _REACH)):
+            return p
+        low, high = 0.0, 1.0 / _REACH
+        for _ in range(8):
+            middle = (low + high) / 2
+            if self.allows(self._scaled(p, middle)):
+                low = middle
+            else:
+                high = middle
+        return self._scaled(p, low * _REACH)
+
+    @staticmethod
+    def _scaled(p: Pose, amount: float) -> Pose:
+        out = p.copy()
+        out[:6] *= amount
+        return out
+
+
 class MotionMixer:
     """Blends gaze, posture, gestures and recorded moves into one target."""
 
@@ -82,6 +123,9 @@ class MotionMixer:
         self._move_done = threading.Event()
         self._move_done.set()
         self._out = np.zeros(POSE_SIZE)
+        self._sway_target = np.zeros(POSE_SIZE)
+        self._sway = np.zeros(POSE_SIZE)
+        self._reach = Reach()
         self._last_tick: Optional[float] = None
 
     def start(self) -> None:
@@ -103,6 +147,12 @@ class MotionMixer:
         self._move_done.set()
         if self._thread:
             self._thread.join(timeout=2.0)
+
+    def set_sway(self, offsets: Sequence[float]) -> None:
+        """Follow the voice: head x, y, z in metres, roll, pitch, yaw in radians."""
+        sway = np.zeros(POSE_SIZE)
+        sway[:6] = offsets
+        self._sway_target = sway
 
     def look(self, head: np.ndarray, body_yaw: float) -> None:
         """Follow a gaze target."""
@@ -200,7 +250,9 @@ class MotionMixer:
 
         step = speed * dt
         self._out = self._out + np.clip(target - self._out, -step, step)
-        return self._out
+        self._sway += (self._sway_target - self._sway) * min(1.0, dt / _SWAY_SECONDS)
+        head = compose_world_offset(to_head(self._out), to_head(self._sway))
+        return self._reach.limit(to_pose(head, self._out[6:8], self._out[8]))
 
     @staticmethod
     def _breathing(now: float, asleep: bool) -> Pose:

@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from pet.emotions import EMOTIONS, POSTURES
-from pet.motion import _LIMIT, _SPEED, RATE_HZ, MotionMixer, to_head, to_pose
+from pet.motion import _LIMIT, _SPEED, RATE_HZ, MotionMixer, Reach, to_head, to_pose
 
 
 class FakeClock:
@@ -136,3 +136,38 @@ def test_postures_hold_until_changed(mixer, clock):
     mixer.set_posture("neutral")
     settled = run(mixer, clock, 3)[-1]
     assert np.allclose(settled, POSTURES["neutral"], atol=np.radians(4))
+
+
+def test_every_target_is_within_the_robots_reach(mixer, clock):
+    # The first real run failed here: a recorded move, high up, plus speech sway.
+    reach = Reach()
+    rng = np.random.default_rng(0)
+
+    class HighMove:
+        duration = 4.0
+
+        def evaluate(self, t):
+            lift = np.array([0, 0, 0.024, 0, 0.35 * np.sin(4 * t), 0, 0, 0, 0])
+            return to_head(lift), np.zeros(2), 0.0
+
+    mixer.play(HighMove())
+    sent = []
+    for _ in range(40):
+        mixer.set_sway(rng.uniform(-1, 1, 6) * [7e-3, 6e-3, 4e-3, 0.06, 0.12, 0.2])
+        sent.extend(run(mixer, clock, 0.1))
+
+    assert all(reach.allows(p) for p in sent)
+    assert np.ptp([p[4] for p in sent]) > np.radians(10)
+
+
+def test_poses_within_reach_are_left_alone():
+    p = np.array([0, 0, 0.005, 0.1, 0.1, 0.2, 0.3, -0.3, 0.2])
+
+    assert np.array_equal(Reach().limit(p), p)
+
+
+def test_the_head_sways_with_the_voice(mixer, clock):
+    before = run(mixer, clock, 0.2)[-1]
+    mixer.set_sway([0, 0, 0, 0, 0, 0.1])
+
+    assert run(mixer, clock, 0.4)[-1][5] - before[5] == pytest.approx(0.1, abs=0.01)
