@@ -1,34 +1,34 @@
 {
   "stats": {
     "total": 1627,
-    "skipped": 17,
     "passed": 1610,
+    "skipped": 17,
     "new": 3
   },
   "status": "passed",
   "hasComparisonHistory": true,
   "newTests": [
-    "0eaeb94340bfed550e8db5d44d3024a5",
-    "e123e024d5e81baa95c72960348e2a9b",
-    "9799a445ada0eccdbdd7c90a08d6c9d7"
+    "786ca47af3613cb8ca995f4ccbd1c3b2",
+    "0142260275f0f66415561608052784c2",
+    "20748899251de710b63da4c9be9708e5"
   ],
   "flakyTests": [],
   "retryTests": [],
   "name": "Reachy Mini Tests",
-  "duration": 172863748,
-  "createdAt": 1798261804218,
+  "duration": 172867211,
+  "createdAt": 1798261942876,
   "plugin": "Awesome",
   "meta": {
-    "reportId": "004a8aa5-ff51-4f91-8483-a20cc3ca1373",
+    "reportId": "aced5037-e0ce-4b64-b429-15d77ab5ffe1",
     "singleFile": false,
     "withTestResultsLinks": true
   },
   "pluginId": "awesome",
   "pullRequestHref": "",
-  "jobHref": "https://github.com/pyang2045/reachy_mini/actions/runs/51514888784",
-  "commitSha": "11e8a112232760a7b74241457b2934810841914a",
-  "commitHref": "https://github.com/pyang2045/reachy_mini/commit/11e8a112232760a7b74241457b2934810841914a",
-  "ciRunHref": "https://github.com/pyang2045/reachy_mini/actions/runs/51514888784",
+  "jobHref": "https://github.com/pyang2045/reachy_mini/actions/runs/51515100668",
+  "commitSha": "67514b7b4e622db14cc9710f002a27bc70901f6d",
+  "commitHref": "https://github.com/pyang2045/reachy_mini/commit/67514b7b4e622db14cc9710f002a27bc70901f6d",
+  "ciRunHref": "https://github.com/pyang2045/reachy_mini/actions/runs/51515100668",
   "ciRunName": "Allure Report",
   "href": "awesome/",
   "coverage": 68

@@ -1,1 +1,1 @@
-{"id":"85f0eb8827bed0b37a0fca923efc854b.975101906ca84f11fe0fe8707f911d95","fullName":"tests.unit_tests.test_daemon_utils#test_is_localhost_false","name":"test_is_localhost_false[example.com]","status":"passed","testResultsByEnv":{"default":"4c098c7cb846b40c309dc1b4020757e0"}}
+{"id":"85f0eb8827bed0b37a0fca923efc854b.975101906ca84f11fe0fe8707f911d95","fullName":"tests.unit_tests.test_daemon_utils#test_is_localhost_false","name":"test_is_localhost_false[example.com]","status":"passed","testResultsByEnv":{"default":"8a965d7a1919bdfa5440391d27f6ca21"}}
