@@ -216,6 +216,8 @@ struct PetControlTests {
         app.arguments = ["-c", "'\(script)' qwen >/dev/null & wait"]
         app.environment = stage.environment
         try app.run()
+        // Without this, a failure would leave the script and its children running.
+        defer { stage.ids.forEach { kill($0, SIGTERM) } }
         for _ in 0..<100 where !stage.read("events").contains("pet starts") {
             try await Task.sleep(for: .milliseconds(100))
         }
