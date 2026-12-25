@@ -1,0 +1,67 @@
+#!/bin/bash
+# Starts, stops and checks pet mode through the Reachy Pet app, which holds the
+# camera and microphone permission. Works only on this Mac.
+#
+#   reachy-pet start taiwanese|qwen|apple   returns once the pet listens
+#   reachy-pet stop                         returns once the robot sleeps
+#   reachy-pet status
+#
+# The exit status is 0 on success and 1 on a problem.
+
+HOME_DIR=${REACHY_PET_HOME:-$HOME/.reachy-pet}
+SOCKET=$HOME_DIR/control.sock
+
+ask() { printf '%s\n' "$*" | nc -U "$SOCKET" 2>/dev/null; }
+
+usage() {
+  sed -n 's/^#   //p' "$0" >&2
+  exit 1
+}
+
+open_app() {
+  [ -n "$(ask status)" ] && return
+  open -g -b com.pyang2045.reachy-pet || exit 1
+  for _ in $(seq 40); do
+    [ -n "$(ask status)" ] && return
+    sleep 0.5
+  done
+  echo "problem: the Reachy Pet app did not open." >&2
+  exit 1
+}
+
+settle() { # waits while the pet is on its way somewhere, then prints where it ended
+  local now last=""
+  while now=$(ask status); do
+    case "$now" in
+    asking* | starting* | stopping*)
+      [ "$now" = "$last" ] || echo "$now"
+      last=$now
+      sleep 1
+      ;;
+    *) break ;;
+    esac
+  done
+  echo "${now:-problem: the Reachy Pet app closed.}"
+  case "$now" in "$1"*) exit 0 ;; *) exit 1 ;; esac
+}
+
+case "$1" in
+start)
+  [ $# -eq 2 ] || usage
+  open_app
+  answer=$(ask "start $2")
+  [ "$answer" = ok ] || { echo "$answer"; exit 1; }
+  settle "ready $2"
+  ;;
+stop)
+  answer=$(ask stop)
+  [ -n "$answer" ] || { echo "stopped"; exit 0; }
+  settle stopped
+  ;;
+status)
+  answer=$(ask status)
+  echo "${answer:-stopped}"
+  case "$answer" in problem*) exit 1 ;; esac
+  ;;
+*) usage ;;
+esac
